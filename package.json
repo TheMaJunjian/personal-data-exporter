@@ -1,0 +1,24 @@
+{
+  "name": "personal-data-exporter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "个人平台数据导出工具；目前支持知乎，可生成公论阅览文件。",
+  "engines": { "node": ">=24.0.0" },
+  "repository": { "type": "git", "url": "https://github.com/TheMaJunjian/personal-data-exporter.git" },
+  "scripts": {
+    "setup:zhihu": "npm --prefix platforms/zhihu ci",
+    "login:zhihu": "npm --prefix platforms/zhihu run login --",
+    "crawl:zhihu": "npm --prefix platforms/zhihu run crawl --",
+    "collections:zhihu": "npm --prefix platforms/zhihu run collections --",
+    "activities:zhihu": "npm --prefix platforms/zhihu run activities --",
+    "status:zhihu": "npm --prefix platforms/zhihu run status --",
+    "export:zhihu": "npm --prefix platforms/zhihu run export --",
+    "review:zhihu": "npm --prefix platforms/zhihu run review --",
+    "build:adapter": "npm --prefix platforms/zhihu run build:adapter --",
+    "pack:zhihu": "npm --prefix platforms/zhihu run pack",
+    "check:public": "node scripts/check-public-files.mjs",
+    "test:repository": "node --test tests/*.test.mjs",
+    "test": "npm run test:repository && npm --prefix platforms/zhihu test"
+  }
+}

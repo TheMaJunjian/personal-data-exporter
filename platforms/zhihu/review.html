@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>知乎导出 · 关系校对</title>
+  <link rel="stylesheet" href="/review.css">
+  <script type="module" src="/review.mjs"></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">论</span><div><h1>知乎导出 <span>／ 关系校对</span></h1><p>保留原始记录，单独整理回复关系。</p></div></div>
+    <div class="header-actions"><span class="local-tag">本机工具</span><button id="refresh" class="button secondary" type="button">刷新档案</button><a class="button primary" href="/api/export" download="zhihu-reviewed.json">下载整理结果</a></div>
+  </header>
+  <div class="status-bar"><div><p id="summary">正在读取本地档案…</p><p id="provenance" class="provenance"></p></div><p id="status" role="status" aria-live="polite"></p></div>
+  <div id="error" class="error-banner" role="alert" hidden></div>
+  <main class="workspace">
+    <aside class="works-panel" aria-label="作品列表">
+      <div class="panel-heading"><h2>作品</h2><span id="works-count" class="count"></span></div>
+      <label class="search-label" for="work-search">筛选作品</label><input id="work-search" type="search" placeholder="搜索标题或原文" autocomplete="off">
+      <div id="work-list" class="work-list"><p class="empty">正在载入…</p></div>
+    </aside>
+    <section class="comments-panel" aria-labelledby="thread-title">
+      <header class="thread-heading"><div><p id="thread-type" class="eyebrow">原始资料</p><h2 id="thread-title">选择一篇作品</h2><p id="thread-meta" class="muted"></p></div><a id="source-link" class="text-link" target="_blank" rel="noopener noreferrer" hidden>查看原文 ↗</a></header>
+      <details id="item-original" class="item-original" hidden><summary>查看作品正文与来源</summary><div id="item-text" class="source-text"></div><p id="item-source-id" class="source-id"></p><p id="item-coverage" class="muted"></p></details>
+      <div class="comment-toolbar"><span id="comment-count">评论</span><label class="check-label"><input id="only-pending" type="checkbox">只看待确认</label></div>
+      <p class="list-note">先按顺序自动建立，再在右侧调整。单击评论切换选中；双击评论正文或阅读区空白，清空选择暂存区和来源、目标集合，不改已保存关系。</p>
+      <section class="sequence-tools" aria-label="按顺序建立回复"><div class="sequence-actions"><button id="build-sequence" class="button secondary" type="button">按顺序自动建立回复</button><button id="undo-batch" class="button secondary" type="button">撤销本次批量</button></div><p id="sequence-help" class="field-help"></p><p id="undo-help" class="field-help"></p></section>
+      <div id="comment-list" class="comment-list"></div>
+    </section>
+    <aside class="editor-panel" aria-labelledby="editor-title">
+      <div class="panel-heading"><h2 id="editor-title">调整回复关系</h2></div>
+      <section class="set-builder" aria-label="来源和目标集合">
+        <div class="set-heading"><h3>选择暂存区</h3><button id="clear-selection" class="text-button" type="button">清空</button></div>
+        <p id="selection-count" class="selection-count">已选择 0 条</p>
+        <div id="staged-set" class="set-chips staged-chips"></div>
+        <div class="staging-actions"><button id="add-sources" class="button secondary" type="button">加入来源集合</button><button id="add-targets" class="button secondary" type="button">加入目标集合</button></div>
+        <div class="relation-direction"><span>来源 → 目标</span><span class="relation-type">回复</span></div>
+        <div class="relation-sets"><section><div class="set-heading"><h3>来源集合</h3><button id="clear-sources" class="text-button" type="button">清空</button></div><div id="source-set" class="set-chips"></div></section><section><div class="set-heading"><h3>目标集合</h3><button id="clear-targets" class="text-button" type="button">清空</button></div><div id="target-set" class="set-chips"></div></section></div>
+        <p id="set-summary" class="field-help"></p><button id="save-sets" class="button primary" type="button">建立回复关系并保存</button><p id="batch-status" class="save-status" role="status" aria-live="polite"></p>
+      </section>
+      <div class="panel-heading detail-heading"><h2>单条评论详情</h2></div>
+      <div id="editor-empty" class="empty">选择一条评论后，在这里确认它回复了谁。</div>
+      <form id="relation-form" hidden>
+        <div class="selected-heading"><strong id="selected-author"></strong><details class="source-details"><summary>来源编号</summary><span id="selected-id" class="source-id"></span></details></div>
+        <div id="selected-text" class="selected-text source-text"></div>
+        <dl class="relation-summary"><div><dt>原始关系</dt><dd id="original-parent"></dd></div><div><dt>当前关系</dt><dd id="effective-parent"></dd></div></dl>
+        <div id="source-context" class="context-notes"></div>
+        <label class="field-label" for="parent-select">单条关系调整 <span class="optional">高级选项</span></label><select id="parent-select" name="parent" required></select>
+        <p class="field-help">多个回复对象请使用来源／目标集合。这里选择某条评论会设为唯一回复对象；选择顶层表示直接回复作品；使用原始关系会撤销手动判断。</p>
+        <label class="field-label" for="relation-note">调整说明 <span class="optional">选填</span></label><textarea id="relation-note" name="note" rows="3" maxlength="2000" placeholder="可记录判断依据，方便之后复核。"></textarea>
+        <div class="form-actions"><button id="save-relation" class="button primary" type="submit">保存关系</button><button id="reset-relation" class="button secondary" type="button">撤销调整</button></div>
+        <p id="save-status" class="save-status" role="status" aria-live="polite"></p>
+        <details id="history" class="history"><summary id="history-title">调整记录</summary><ol id="history-list"></ol></details>
+      </form>
+      <p class="editor-footnote">调整会单独保存。原评论正文、原作者和原站关系记录始终保留。</p>
+    </aside>
+  </main>
+</body>
+</html>

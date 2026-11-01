@@ -1,0 +1,16 @@
+{
+  "format": "personal-data-exporter-gonglun-adapter",
+  "version": 1,
+  "snapshotSha256": "4f697cc4c514be23ea54af5f8c89442b504eaabd1e3883c35f1fa9e297067705",
+  "sourceProject": "Gonglun",
+  "sourceRevision": null,
+  "sourceState": "migrated-runtime-snapshot",
+  "sourceInputs": [],
+  "exports": [
+    "prepareZhihuForViewing",
+    "serializeZhihuViewingData"
+  ],
+  "outputFormat": "gonglun-view-3",
+  "outputFormatVersion": 5,
+  "notice": "迁移时固定的已验证自包含 ESM 适配器；来源为公论开发工作区生成物，未宣称对应某个已发布提交。此快照即独立构建输入。"
+}

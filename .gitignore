@@ -1,0 +1,16 @@
+# Local accounts, browser sessions, source exports and generated files.
+**/data/
+**/auth/
+**/node_modules/
+**/dist/
+**/coverage/
+**/profile-chrome*/
+**/profile-msedge*/
+**/browser-profile*/
+.env
+.env.*
+!.env.example
+*.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
