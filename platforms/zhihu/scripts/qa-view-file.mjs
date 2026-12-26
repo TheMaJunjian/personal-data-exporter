@@ -6,6 +6,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { performance } from 'node:perf_hooks';
 import { prepareZhihuForViewing, serializeZhihuViewingData } from '../lib/gonglun-view-adapter.mjs';
 import { buildMissingContentReport } from '../src/missing-content.mjs';
+import { readCheckpoint } from '../src/checkpoint-store.mjs';
+import { classificationDescendants, indexGlobalSourceTypes } from './view-hierarchy.mjs';
+import { validateCompactZhihuView, isCompactZhihuView } from '../src/gonglun-compact.mjs';
 
 // Read-only QA uses the bundled adapter. Native workbench checks additionally
 // require an explicitly supplied Gonglun source tree; no sibling path is guessed.
@@ -48,7 +51,7 @@ try {
   const metadata = await stat(report.file), text = await readFile(report.file, 'utf8');
   report.bytes = metadata.size; report.modifiedAt = metadata.mtime.toISOString();
   report.sha256 = createHash('sha256').update(text).digest('hex');
-  const source = timed('parseMs', () => JSON.parse(text));
+  const source = fromCheckpoint ? await readCheckpoint(report.file) : timed('parseMs', () => JSON.parse(text));
   if (fromCheckpoint) requireCheck(['gonglun-zhihu-crawl', 'gonglun-zhihu-activity-crawl'].includes(source.format) && source.archive, 'sourceCheckpoint');
   let model = { validateExportForViewing: value => ({ data: prepareZhihuForViewing(value) }), serializeGonglunZhihuViewingData: serializeZhihuViewingData,
     getZhihuMissingContent: value => buildMissingContentReport(value.zhihu.archive).entries.flatMap(entry => entry.fields) };
@@ -74,6 +77,20 @@ export { deriveContainerEffect } from './frontend/src/pages/workbench/model/cont
   const input = fromCheckpoint ? timed('buildNativeFromCheckpointMs', () => JSON.parse(model.serializeGonglunZhihuViewingData(source.archive))) : source;
   report.inputKind = fromCheckpoint ? 'in-memory-checkpoint-preview' : 'saved-view-file';
   if (fromCheckpoint) report.checkpoint = { status: source.status, result: source.result, pending: source.queue?.length, requests: source.requestCount, updatedAt: source.updatedAt };
+  if (isCompactZhihuView(input)) {
+    const native = timed('validateCompactMs', () => validateCompactZhihuView(input));
+    requireCheck(isDeepStrictEqual(native, input), 'noRepeatedContentOrLegacyEnvelope');
+    requireCheck(!input.zhihu && !input.localOperations && !input.overrides, 'legacyEnvelopeAbsent');
+    const data = gonglunSource ? model.validateExportForViewing(native).data : native;
+    const projected = model.projectWorkbenchSnapshot ? model.projectWorkbenchSnapshot(model.archiveToWorkbenchSnapshot(data)) : null;
+    report.inputKind = 'compact-native-view';
+    report.nativeBytes = metadata.size;
+    report.counts = { messages: native.messages.length, relations: native.relations.length,
+      items: native.messages.filter(message => message.id.startsWith('zhihu:item:')).length,
+      comments: native.messages.filter(message => message.id.startsWith('zhihu:comment:')).length, edges: projected?.edges.length ?? null };
+    report.notRun.push('discardedOriginalArchiveHistory', 'discardedLegacyLocalLog');
+    report.ok = true;
+  } else {
   requireCheck(input.format === 'gonglun-view-3' && input.zhihu?.archive, 'nativeZhihuEnvelope');
   report.nativeBytes = Buffer.byteLength(JSON.stringify(input));
   report.size = timed('measureSizeMs', () => sizeOf(input));
@@ -110,23 +127,19 @@ export { deriveContainerEffect } from './frontend/src/pages/workbench/model/cont
   requireCheck(categories.length === sourceTypes.size && categories.every(([id, meta]) => sourceTypes.has(meta.sourceId) && id === `zhihu:type:${meta.sourceId}`), 'oneCategoryPerPresentSourceType');
   const questionIds = new Set(archive.items.filter(item => item.type === 'answer' && item.question?.id).map(item => item.question.id));
   requireCheck(questions.length === questionIds.size, 'oneClassificationPerReferencedQuestion');
-  const questionByThread = new Map(archive.items.filter(item => item.type === 'answer' && item.question?.id)
-    .flatMap(item => [[`${item.type}:${item.id}`, item.question.id], [item.id, item.question.id]]));
   // Local organization intentionally replaces direct base membership with JOIN
   // history. Check the original source hierarchy against its own projection,
   // while the edited document is checked separately for targets and roundtrip.
   const sourceHierarchy = prepareZhihuForViewing(archive);
   const relations = new Map(sourceHierarchy.relations.map(relation => [relation.id, relation]));
-  const membersByQuestion = new Map(questions.map(([id, meta]) => [meta.sourceId, new Set(relations.get(id).targetRefs.map(ref => ref.messageId || ref.relationId))]));
-  const membersByType = new Map(categories.map(([id, meta]) => [meta.sourceId, new Set(relations.get(id).targetRefs.map(ref => ref.messageId || ref.relationId))]));
+  const membersByQuestion = new Map(questions.map(([id, meta]) => [meta.sourceId, classificationDescendants(relations, id)]));
+  const { membersByType, questionByThread, originalRecordsHaveOneTypeBranch } = indexGlobalSourceTypes(sourceHierarchy);
   requireCheck(questions.every(([id]) => membersByType.get('answer')?.has(id)), 'questionCategoriesBelongToAnswers');
-  const typeByThread = new Map(archive.items.flatMap(item => [[`${item.type}:${item.id}`, item.type], [item.id, item.type]]));
   for (const [id, meta] of Object.entries(data.zhihu.byMessageId)) if (['item', 'comment'].includes(meta.kind)) {
     const question = questionByThread.get(meta.threadId);
     if (question) requireCheck(membersByQuestion.get(question)?.has(id), 'answersAndCommentsBelongToQuestion');
-    const type = typeByThread.get(meta.threadId);
-    if (type) requireCheck(question ? !membersByType.get(type)?.has(id) : membersByType.get(type)?.has(id), 'originalRecordsHaveOneTypeBranch');
   }
+  requireCheck(originalRecordsHaveOneTypeBranch, 'originalRecordsHaveOneTypeBranch');
   const inactive = new Set(data.zhihu.inactiveRelationIds);
   const activityEvents = Object.entries(data.zhihu.byMessageId).filter(([, meta]) => meta.kind === 'activity-event');
   requireCheck(activityEvents.length === (archive.activitySource?.events.length || 0), 'allSourceEventsRetained');
@@ -156,7 +169,7 @@ export { deriveContainerEffect } from './frontend/src/pages/workbench/model/cont
   requireCheck(isDeepStrictEqual(reopened.zhihu.localOperations, data.zhihu.localOperations), 'roundtripLocalHistory');
   requireCheck(isDeepStrictEqual(reopened.zhihu.inactiveRelationIds, data.zhihu.inactiveRelationIds), 'roundtripInactiveRelations');
   if (checkpointIndex === 1) {
-    const checkpoint = JSON.parse(await readFile(resolve(arguments_[2]), 'utf8'));
+    const checkpoint = await readCheckpoint(resolve(arguments_[2]));
     report.checkpoint = { status: checkpoint.status, result: checkpoint.result, pending: checkpoint.queue?.length, requests: checkpoint.requestCount };
     requireCheck(isDeepStrictEqual(checkpoint.archive, archive), 'matchesProvidedCheckpoint');
   }
@@ -169,6 +182,7 @@ export { deriveContainerEffect } from './frontend/src/pages/workbench/model/cont
     threadsWithComments: commentsPerThread.size, largestThreadComments: Math.max(0, ...commentsPerThread.values()) };
   report.maxRssKiB = process.resourceUsage().maxRSS;
   report.ok = true;
+  }
 } catch (error) {
   report.ok = false; report.errors.push(error instanceof Error ? error.message : 'QA failed'); process.exitCode = 1;
 }

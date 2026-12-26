@@ -2,6 +2,11 @@ import { join } from 'node:path';
 import { toMarkdown } from './archive.mjs';
 import { buildMissingContentReport } from './missing-content.mjs';
 import { readJSON, writeJSON, writeAtomic } from './storage.mjs';
+import { compactZhihuView, isCompactZhihuView } from './gonglun-compact.mjs';
+
+export function serializeCrawlView(data) {
+  return JSON.stringify({ ...compactZhihuView(data), exportedAt: new Date().toISOString() }, null, 2);
+}
 
 export async function loadViewAdapter() {
   try { return await import('../lib/gonglun-view-adapter.mjs'); }
@@ -44,7 +49,15 @@ function newestHistory(values, fields, label) {
 /** Rebase compatible append-only edits on new source evidence without rewriting edit files. */
 export function prepareCrawlView(archive, { reviewed, gonglun, overrides, archives = [] } = {}, adapter) {
   const base = adapter.prepareZhihuForViewing(archive);
-  const documents = [reviewed, gonglun, ...archives].filter(Boolean).map(value => adapter.prepareZhihuForViewing(value));
+  const compactDocuments = [reviewed, gonglun, ...archives].filter(isCompactZhihuView);
+  for (const document of compactDocuments) {
+    const source = document.source, owner = base.zhihu.archive.owner;
+    const sameOwner = source.ownerId && owner?.id ? source.ownerId === owner.id : source.ownerUrl && owner?.url && source.ownerUrl === owner.url;
+    if (!sameOwner || source.scope !== (base.zhihu.archive.activitySource?.scope || 'own')) throw new Error('已有精简阅览文件属于不同用户或资料范围，未覆盖。');
+    const ids = new Set(base.messages.map(message => message.id));
+    if (document.messages.some(message => /^zhihu:(item|comment|question):/.test(message.id) && !ids.has(message.id))) throw new Error('最新采集缺少已有精简文件中的原文消息，未覆盖。');
+  }
+  const documents = [reviewed, gonglun, ...archives].filter(value => value && !isCompactZhihuView(value)).map(value => adapter.prepareZhihuForViewing(value));
   for (const document of documents) {
     const previous = document.zhihu.archive, current = base.zhihu.archive;
     const sameOwner = previous.owner?.id && current.owner?.id ? previous.owner.id === current.owner.id
@@ -84,7 +97,7 @@ export function prepareCrawlView(archive, { reviewed, gonglun, overrides, archiv
   const choices = [base, ...documents];
   const chosenOverrides = newestHistory([...choices.map(value => value.zhihu.overrides), ...(overrides ? [overrides] : [])], ['revisions'], '回复调整历史');
   const local = newestHistory(choices.map(value => value.zhihu.localOperations), ['operations', 'messages', 'replyDefinitions'], '本地内容调整历史');
-  const view = documents.find(value => value.zhihu.localOperations === local)?.view || documents.find(value => value.view)?.view;
+  const view = documents.find(value => value.zhihu.localOperations === local)?.view || documents.find(value => value.view)?.view || compactDocuments.find(value => value.view)?.view;
   return adapter.prepareZhihuForViewing({ ...base, ...(view ? { view } : {}),
     zhihu: { ...base.zhihu, overrides: chosenOverrides, localOperations: local },
   });
@@ -96,7 +109,7 @@ export async function writeCrawlExports(directory, archive, dependencies = {}) {
   const adapter = dependencies.adapter || await loadViewAdapter();
   const [reviewed, gonglun, overrides, storedArchive] = await Promise.all(['reviewed.json', 'gonglun.json', 'overrides.json', 'archive.json'].map(name => read(join(directory, name), null)));
   const data = prepareCrawlView(archive, { reviewed, gonglun, overrides, archives: storedArchive ? [storedArchive] : [] }, adapter);
-  const content = adapter.serializeZhihuViewingData(data);
+  const content = serializeCrawlView(data);
   const missing = buildMissingContentReport(archive), markdown = toMarkdown(archive);
   await json(join(directory, 'archive.json'), archive);
   await write(join(directory, 'archive.md'), markdown);

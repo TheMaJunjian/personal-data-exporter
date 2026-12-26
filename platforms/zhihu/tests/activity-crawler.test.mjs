@@ -293,3 +293,38 @@ test('progress display failures do not retry or discard durably checkpointed pag
   assert.equal(state.result, 'complete'); assert.equal(snapshots.at(-1).status, 'complete');
   assert.equal(network.calls.filter(url => url === activitiesUrl('owner')).length, 1);
 });
+
+test('published page snapshots remain unchanged through later comments, versions, completion and resume', async () => {
+  const freeze = value => {
+    if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+      Object.freeze(value); for (const child of Object.values(value)) freeze(child);
+    }
+    return value;
+  };
+  const map = feedMap();
+  map.set(detailUrl('answer', '20'), item('20', { comment_count: 2 }));
+  map.set(rootCommentsUrl('answer', '20'), page([{ id: '30', content: '', child_comment_count: 1 }]));
+  map.set(childCommentsUrl('30'), page([{ id: '31', content: '', reply_comment_id: '30' }]));
+  const saved = [], bytes = [];
+  const checkpoint = async state => { saved.push(freeze(state)); bytes.push(JSON.stringify(state)); };
+  const first = await crawlActivity(freeze(createActivityCrawlState({ token: 'owner', scope: 'activities' })), {
+    transport: transport(map), maxRequests: 4, onCheckpoint: checkpoint,
+  });
+  assert.equal(first.queue[0].kind, 'child-comments');
+  const done = await crawlActivity(first, { transport: transport(map), onCheckpoint: checkpoint });
+  assert.equal(done.result, 'complete'); assert.equal(done.archive.comments.length, 2);
+  saved.forEach((state, i) => assert.equal(JSON.stringify(state), bytes[i]));
+  assert.equal(first.archive.comments.length, 1);
+});
+
+test('aborting an in-flight request retains its task without marking cancellation as a collection error', async () => {
+  const map = feedMap(), controller = new AbortController();
+  const first = await crawlActivity(createActivityCrawlState({ token: 'owner', scope: 'activities' }), { transport: transport(map), maxRequests: 2 });
+  const before = JSON.stringify(first);
+  const stopped = await crawlActivity(first, { signal: controller.signal, transport: { request: async () => {
+    controller.abort(); throw new Error('STRUCTURAL CANCELLED REQUEST');
+  } } });
+  assert.equal(stopped.status, 'paused'); assert.equal(stopped.pauseReason, 'aborted'); assert.equal(stopped.lastError, null);
+  assert.deepEqual(stopped.queue, first.queue); assert.deepEqual(stopped.archive.items, first.archive.items);
+  assert.equal(JSON.stringify(first), before);
+});

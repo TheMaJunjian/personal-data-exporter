@@ -86,7 +86,8 @@ test('derived output generation writes native Gonglun automatically and never re
   assert.deepEqual(writes.map(([name]) => name), ['archive.json', 'archive.md', 'missing-content.json', 'gonglun.json']);
   const saved = JSON.parse(writes.at(-1)[1]);
   assert.equal(saved.format, 'gonglun-view-3');
-  assert.deepEqual(saved.zhihu.localOperations, gonglun.zhihu.localOperations);
+  assert.equal(saved.zhihu, undefined);
+  assert.deepEqual(saved.messages.map(message => message.parts), gonglun.messages.map(message => message.parts));
   assert.equal(files.get('checkpoint.json').archive, original);
 });
 

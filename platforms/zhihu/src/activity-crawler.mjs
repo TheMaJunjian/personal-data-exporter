@@ -11,13 +11,95 @@ const unique = values => [...new Set(values)];
 const series = (expected = null) => ({ isEnd: false, seenUrls: [], ids: [], expected, reportedTotals: [], issues: [] });
 const issue = (code, message, url) => ({ code, message, ...(url ? { url: safeSourceUrl(url) } : {}) });
 
+// Page size is not part of a child-comment cursor's identity. Old checkpoints
+// retain their original URLs and completed keys even when a request uses 50.
+const taskPageKeys = new WeakMap(), completedIndexes = new WeakMap();
+function pageKey(taskOrKey) {
+  const value = typeof taskOrKey === 'string' ? taskOrKey : key(taskOrKey);
+  if (!value.startsWith('child-comments:')) return value;
+  const cached = typeof taskOrKey === 'object' && taskPageKeys.get(taskOrKey);
+  if (cached?.value === value) return cached.key;
+  let start = value.indexOf('https://');
+  if (start < 0) start = value.indexOf('http://');
+  if (start < 0) return value;
+  const url = new URL(value.slice(start));
+  url.searchParams.delete('limit'); url.searchParams.sort();
+  const result = value.slice(0, start) + url.href;
+  if (typeof taskOrKey === 'object') taskPageKeys.set(taskOrKey, { value, key: result });
+  return result;
+}
+function completedPages(completed) {
+  let index = completedIndexes.get(completed);
+  if (!index || index.length !== completed.length) {
+    index = { length: completed.length, keys: new Set(completed.map(pageKey)) };
+    completedIndexes.set(completed, index);
+  }
+  return index.keys;
+}
+function completeTask(state, task) {
+  const index = completedPages(state.completed);
+  state.completed.push(key(task)); index.add(pageKey(task));
+  completedIndexes.set(state.completed, { length: state.completed.length, keys: index });
+}
+function childTaskWithSize(task, size) {
+  const url = new URL(task.url);
+  if (url.searchParams.get('limit') === String(size)) return task;
+  url.searchParams.set('limit', String(size));
+  return { ...task, url: url.href };
+}
+async function requestPage(state, task, transport) {
+  if (task.kind !== 'child-comments') return { task, raw: await transport.request(task.url) };
+  const progress = state.references[task.threadId].children[task.rootId];
+  const small = childTaskWithSize(task, 20);
+  const large = Number.isSafeInteger(progress.expected) && progress.expected - progress.ids.length > 20 && progress.pageSize !== 20;
+  if (!large) return { task: small, raw: await transport.request(small.url) };
+  const preferred = childTaskWithSize(task, 50);
+  let raw;
+  try { raw = await transport.request(preferred.url); }
+  catch (error) {
+    // Permission and throttling responses still pause immediately. Only a
+    // rejected page-size parameter can fall back to the already supported size.
+    if (![400, 422].includes(error?.status)) throw error;
+  }
+  if (raw && activityPageInfo(raw, preferred.url).data.length) return { task: preferred, raw };
+  // An unexpectedly empty larger page must never mark an unfinished thread
+  // complete. Confirm with 20, and remember that choice for this child series.
+  return { task: small, raw: await transport.request(small.url), smallPagesOnly: true };
+}
+
 function sync(state) {
-  if (state.archive) state.archive.activitySource = structuredClone({ version: 1, scope: state.scope,
-    events: state.events, folders: state.folders, coverage: state.coverage, unparsedRecords: state.unparsedRecords });
+  if (state.archive) state.archive = { ...state.archive, activitySource: { version: 1, scope: state.scope,
+    events: state.events, folders: state.folders, coverage: state.coverage, unparsedRecords: state.unparsedRecords } };
   return state;
 }
+
+// Each page is a transaction. Unchanged records are shared between immutable
+// checkpoints; only the lists and references this page may modify are copied.
+const origins = new WeakMap();
+function copySeries(value) {
+  return { ...value, seenUrls: [...value.seenUrls], ids: [...value.ids],
+    reportedTotals: [...(value.reportedTotals || [])], issues: [...value.issues] };
+}
+function forkState(state) {
+  const next = { ...state, queue: [...state.queue], completed: [...state.completed],
+    references: { ...state.references }, folderProgress: { ...state.folderProgress }, list: copySeries(state.list),
+    events: [...state.events], folders: [...state.folders], currentEventIds: state.currentEventIds ? [...state.currentEventIds] : undefined,
+    currentFolderIds: state.currentFolderIds ? [...state.currentFolderIds] : undefined, unparsedRecords: [...state.unparsedRecords] };
+  completedIndexes.set(next.completed, { length: next.completed.length, keys: new Set(completedPages(state.completed)) });
+  origins.set(next, state);
+  return next;
+}
+function writableReference(state, threadId) {
+  const reference = state.references[threadId];
+  if (reference && reference === origins.get(state)?.references[threadId]) {
+    state.references[threadId] = { ...reference, eventIds: [...reference.eventIds], root: copySeries(reference.root),
+      children: { ...reference.children }, commentRelations: { ...reference.commentRelations }, issues: [...reference.issues] };
+  }
+  return state.references[threadId];
+}
 function enqueue(state, task) {
-  if (!state.completed.includes(key(task)) && !state.queue.some(entry => key(entry) === key(task))) state.queue.push(task);
+  const identity = pageKey(task);
+  if (!completedPages(state.completed).has(identity) && !state.queue.some(entry => pageKey(entry) === identity)) state.queue.push(task);
 }
 function observe(state, task, { items = [], comments = [], issues = [] } = {}) {
   const questions = items.filter(item => item.type === 'answer' && typeof item.question?.id === 'string' && item.question.id)
@@ -27,15 +109,15 @@ function observe(state, task, { items = [], comments = [], issues = [] } = {}) {
       reason: '仅由本人收藏夹或动态响应引用的资料；不声明全账号或全部历史。' } });
 }
 function saveRecord(records, incoming) {
-  const previous = records.find(record => record.id === incoming.id);
+  const position = records.findIndex(record => record.id === incoming.id), previous = records[position];
   if (!previous) {
     records.push({ ...incoming, firstCapturedAt: incoming.capturedAt, lastCapturedAt: incoming.capturedAt, versions: [structuredClone(incoming)] });
     return;
   }
   const comparable = value => { const { capturedAt, firstCapturedAt, lastCapturedAt, versions, ...source } = value; return source; };
-  const versions = previous.versions || [comparable(previous)];
+  const versions = previous.versions ? [...previous.versions] : [comparable(previous)];
   if (!versions.some(value => evidenceKey(comparable(value)) === evidenceKey(comparable(incoming)))) versions.push(structuredClone(incoming));
-  Object.assign(previous, incoming, { versions, lastCapturedAt: incoming.capturedAt });
+  records[position] = { ...previous, ...incoming, versions, lastCapturedAt: incoming.capturedAt };
 }
 function unparsed(state, task, raw, code, message) {
   const entry = { task: task.kind, sourceUrl: safeSourceUrl(task.url), source: activityEvidence(raw), issue: issue(code, message, task.url) };
@@ -56,7 +138,9 @@ function advance(state, task, progress, page) {
     return;
   }
   const next = { ...task, url: page.next };
-  if (progress.seenUrls.includes(page.next) || state.completed.includes(key(next)) || state.queue.some(entry => key(entry) === key(next))) {
+  const identity = pageKey(next);
+  if (progress.seenUrls.some(url => pageKey({ ...task, url }) === identity) || completedPages(state.completed).has(identity)
+    || state.queue.some(entry => pageKey(entry) === identity)) {
     progress.issues.push(issue('repeated-pagination-cursor', '原站返回重复游标，已停止此分页，未标为完整。', task.url));
     return;
   }
@@ -93,7 +177,7 @@ function registerTarget(state, task, event, raw, pageIssues) {
     state.references[threadId] = { type, id, eventIds: [], detailComplete: false, expected: null,
       root: series(), children: {}, commentRelations: {}, issues: [], finished: false };
   }
-  const reference = state.references[threadId];
+  const reference = writableReference(state, threadId);
   reference.finished = false;
   reference.eventIds = unique([...reference.eventIds, event.id]);
   // Full source content from this exact owned feed is already a valid observation.
@@ -115,6 +199,7 @@ function processMember(state, task, raw) {
 }
 function processFeed(state, task, raw) {
   const page = activityPageInfo(raw, task.url), pageIssues = [];
+  if (task.kind === 'folder-items') state.folderProgress[task.folderId] = copySeries(state.folderProgress[task.folderId]);
   const progress = task.kind === 'folder-items' ? state.folderProgress[task.folderId] : state.list;
   // Collection counts describe these folders/items. Dynamic totals have no
   // documented all-history meaning, so do not turn them into a history claim.
@@ -150,7 +235,7 @@ function processFeed(state, task, raw) {
   observe(state, task, { issues: [...pageIssues, ...progress.issues] });
 }
 function processDetail(state, task, raw) {
-  const reference = state.references[task.threadId], item = normalizeItem(raw, reference.type);
+  const reference = writableReference(state, task.threadId), item = normalizeItem(raw, reference.type);
   if (item.id !== reference.id || raw.type && raw.type !== reference.type) throw new Error('详情编号或类型与已取得引用不同');
   reference.detailComplete = item.completeness?.body === 'complete';
   reference.expected = activityCount(item.completeness?.reportedCount);
@@ -158,7 +243,8 @@ function processDetail(state, task, raw) {
   if (state.includeComments) enqueue(state, { kind: 'root-comments', threadId: task.threadId, url: rootCommentsUrl(reference.type, reference.id) });
 }
 function processComments(state, task, raw) {
-  const reference = state.references[task.threadId], page = activityPageInfo(raw, task.url);
+  const reference = writableReference(state, task.threadId), page = activityPageInfo(raw, task.url);
+  if (task.rootId) reference.children[task.rootId] = copySeries(reference.children[task.rootId]);
   const progress = task.kind === 'root-comments' ? reference.root : reference.children[task.rootId];
   const comments = [], pageIssues = [];
   for (const entry of page.data) {
@@ -189,8 +275,10 @@ function processComments(state, task, raw) {
   observe(state, task, { comments, issues: [...pageIssues, ...progress.issues] });
 }
 function finishReferences(state) {
-  for (const [threadId, reference] of Object.entries(state.references)) {
-    if (reference.finished || state.queue.some(task => task.threadId === threadId)) continue;
+  const queuedThreads = new Set(state.queue.map(task => task.threadId));
+  for (const [threadId, previous] of Object.entries(state.references)) {
+    if (previous.finished || queuedThreads.has(threadId)) continue;
+    const reference = writableReference(state, threadId);
     reference.finished = true;
     const item = state.archive.items.find(value => `${value.type}:${value.id}` === threadId);
     if (!item) { reference.issues.push(issue('target-not-retrieved', '未取得引用作品的可转换正文。')); continue; }
@@ -208,20 +296,22 @@ function finishReferences(state) {
     const comments = ids.map(id => reference.commentRelations?.[id]).filter(Boolean);
     if (comments.length !== ids.length) complete = false;
     const rootIds = new Set(reference.root.ids);
+    const commentById = new Map(comments.map(comment => [comment.id, comment]));
+    const commentIds = new Set(ids);
     for (const comment of comments) {
-      const parent = comments.find(value => value.id === comment.parentCommentId);
+      const parent = commentById.get(comment.parentCommentId);
       const root = reference.commentRelations?.[comment.rootCommentId];
       if (!comment.bodyComplete || !comment.rootCommentId || !rootIds.has(comment.rootCommentId)
         || !root || root.from !== 'root-comments' || root.parentCommentId || root.replyToAuthor || root.rootCommentId !== root.id
         || comment.from === 'root-comments' && (comment.id !== comment.rootCommentId || comment.parentCommentId || comment.replyToAuthor)
-        || comment.parentCommentId && !ids.includes(comment.parentCommentId)
+        || comment.parentCommentId && !commentIds.has(comment.parentCommentId)
         || parent && parent.rootCommentId !== comment.rootCommentId
         || comment.id === comment.rootCommentId && comment.parentCommentId
         || comment.rootCommentId !== comment.id && !comment.parentCommentId) complete = false;
       const seen = new Set([comment.id]); let cursor = comment;
       while (cursor?.parentCommentId) {
         if (seen.has(cursor.parentCommentId)) { complete = false; reference.issues.push(issue('reply-cycle', '评论来源关系存在循环，未改写。')); break; }
-        seen.add(cursor.parentCommentId); cursor = comments.find(value => value.id === cursor.parentCommentId);
+        seen.add(cursor.parentCommentId); cursor = commentById.get(cursor.parentCommentId);
       }
     }
     observe(state, { url: item.url || state.owner.url }, { items: [{ ...item, completeness: { ...item.completeness,
@@ -269,46 +359,53 @@ export async function crawlActivity(input, { transport, onCheckpoint = async () 
     || !Array.isArray(input.queue) || !Array.isArray(input.completed) || !input.list || !input.references || !input.folderProgress) throw new TypeError('收藏/动态检查点结构无效');
   if (!(maxRequests === Infinity || Number.isSafeInteger(maxRequests) && maxRequests >= 0)) throw new TypeError('请求预算无效');
   if (typeof transport?.request !== 'function') throw new TypeError('缺少请求传输器');
-  let state = structuredClone(input), attempts = 0;
+  let state = forkState(input), attempts = 0;
   state.currentEventIds ||= state.events.filter(value => state.scope === 'activities' ? state.list.ids.includes(value.id)
     : state.folderProgress[value.folderId]?.ids.includes(`${value.target.type}:${value.target.id}`)).map(value => value.id);
   state.currentFolderIds ||= [...state.list.ids].filter(id => state.folders.some(folder => folder.id === id));
   state.status = 'running'; state.result = null; state.lastError = null; state.pauseReason = null;
-  const save = async () => { state.updatedAt = now(); updateCoverage(state); await onCheckpoint(structuredClone(state));
+  // Callbacks receive stable snapshots. Neither the crawler nor the checkpoint
+  // writer mutates an already published snapshot.
+  const save = async () => { state = { ...state, updatedAt: now() }; updateCoverage(state); await onCheckpoint(state);
     // Display failures cannot undo a durable page or turn it into a request retry.
     try { await onProgress({ scope: state.scope, status: state.status,
     requestCount: state.requestCount, pending: state.queue.length, items: state.archive?.items.length || 0, comments: state.archive?.comments.length || 0,
     events: state.events.length, folders: state.folders.length, lastError: state.lastError }); } catch { /* Progress is informational. */ } };
   while (state.queue.length && attempts < maxRequests && !signal?.aborted) {
     const task = state.queue[0];
-    let candidate = structuredClone(state);
+    let candidate = forkState(state);
+    const requestCount = state.requestCount + 1;
     try {
       validateTask(state, task);
-      attempts++; state.requestCount++; candidate.requestCount = state.requestCount;
-      const raw = await transport.request(task.url);
-      if (task.kind === 'member') processMember(candidate, task, raw);
-      else if (['folders', 'folder-items', 'activities'].includes(task.kind)) processFeed(candidate, task, raw);
-      else if (task.kind === 'detail') processDetail(candidate, task, raw);
-      else processComments(candidate, task, raw);
+      attempts++; candidate.requestCount = requestCount;
+      const page = await requestPage(state, task, transport), requestedTask = page.task;
+      if (task.kind === 'member') processMember(candidate, requestedTask, page.raw);
+      else if (['folders', 'folder-items', 'activities'].includes(task.kind)) processFeed(candidate, requestedTask, page.raw);
+      else if (task.kind === 'detail') processDetail(candidate, requestedTask, page.raw);
+      else {
+        processComments(candidate, requestedTask, page.raw);
+        if (page.smallPagesOnly) candidate.references[task.threadId].children[task.rootId].pageSize = 20;
+      }
     } catch (error) {
       if (error?.status === 404 && task.kind === 'detail') {
-        candidate = structuredClone(state);
-        candidate.references[task.threadId].issues.push(issue('target-unavailable', '已引用作品详情返回 404，保留摘要和来源事件。', task.url));
+        candidate = forkState(state); candidate.requestCount = requestCount;
+        writableReference(candidate, task.threadId).issues.push(issue('target-unavailable', '已引用作品详情返回 404，保留摘要和来源事件。', task.url));
       } else {
-        state.status = 'paused'; state.pauseReason = 'error';
+        state = { ...state, requestCount: candidate.requestCount, status: 'paused', pauseReason: signal?.aborted ? 'aborted' : 'error' };
+        if (signal?.aborted) { state.lastError = null; await save(); return state; }
         state.lastError = { code: error?.status ? 'http-error' : 'activity-request-or-data-error', status: error?.status || null,
           message: error?.status ? `接口返回 HTTP ${error.status}，已暂停并保留当前任务；未绕过限制。` : '请求或响应结构无法继续，当前任务已保留；请检查网络、账号及分页数据。',
           task: task.kind, sourceUrl: safeSourceUrl(task.url) };
         await save(); return state;
       }
     }
-    candidate.queue.shift(); candidate.completed.push(key(task)); state = candidate;
+    candidate.queue.shift(); completeTask(candidate, task); state = candidate;
     finishReferences(state);
     state.status = state.queue.length ? 'running' : 'complete';
     await save();
   }
-  if (state.queue.length) { state.status = 'paused'; state.pauseReason = signal?.aborted ? 'aborted' : 'request-budget'; }
-  else state.status = 'complete';
+  state = { ...state, status: state.queue.length ? 'paused' : 'complete',
+    pauseReason: state.queue.length ? signal?.aborted ? 'aborted' : 'request-budget' : null };
   await save();
   return state;
 }

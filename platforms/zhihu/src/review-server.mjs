@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { readJSON, writeJSON, lockDirectory } from './storage.mjs';
+import { readCheckpoint } from './checkpoint-store.mjs';
 import { createOverrides, getRelations, applyRelation, resetRelation, applyRelationBatch, undoRelationBatch, materializeRelations } from './relations.mjs';
 
 const staticFiles = new Map([
@@ -12,7 +13,7 @@ const staticFiles = new Map([
 ]);
 
 async function loadArchive(directory) {
-  const checkpoint = await readJSON(join(directory, 'checkpoint.json'), null);
+  const checkpoint = await readCheckpoint(join(directory, 'checkpoint.json'), null);
   const archive = checkpoint?.archive || await readJSON(join(directory, 'archive.json'), null);
   if (archive?.format !== 'gonglun-zhihu-archive' || !Array.isArray(archive.items) || !Array.isArray(archive.comments)) {
     throw new Error('此目录没有可整理的知乎档案，请先采集至少一篇作品及评论');

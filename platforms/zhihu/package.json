@@ -7,6 +7,7 @@
   "scripts": {
     "build:adapter": "node scripts/build-view-adapter.mjs",
     "qa:view": "node scripts/qa-view-file.mjs",
+    "migrate:view": "node scripts/migrate-gonglun-file.mjs",
     "pack": "node scripts/build-distribution.mjs",
     "test": "node --test tests/*.test.mjs",
     "login": "node src/cli.mjs login",

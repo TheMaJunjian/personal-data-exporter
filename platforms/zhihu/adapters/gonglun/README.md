@@ -2,6 +2,8 @@
 
 知乎采集核心产出带原站证据和历史版本的归档；本适配器另将它转换为公论 `gonglun-view-3`（`formatVersion: 5`）阅览文件。转换不会发布消息、创建经济记录或把知乎动态变成公论赞同。
 
+适配器提供读取旧档案和生成运行模型的能力；对用户输出的 `gonglun.json` 统一再经 `src/gonglun-compact.mjs` 精简，只保存消息部件及必要的来源身份，不附带整份来源档案、旧整理日志或与部件相同的 `content`。继续采集使用导出目录里的检查点，不依赖阅览文件携带旧档案。
+
 此目录是导出器与[公论](https://github.com/TheMaJunjian/public-opinion)的明确边界：
 
 - `view-adapter.snapshot.mjs`：固定、自包含的 ESM 源快照。它由公论 TypeScript 模型编译生成，不依赖浏览器、原仓库目录或其他运行时包。

@@ -62,7 +62,10 @@ export function runProcess(executable, args, { root = packageRoot, spawnProcess 
     try { child = spawnProcess(executable, args, { cwd: root, stdio: 'inherit', windowsHide: false }); }
     catch { resolve({ code: 1, message: '无法启动所需程序，请确认 Node.js 和 npm 已安装。' }); return; }
     child.once('error', () => resolve({ code: 1, message: '无法启动所需程序，请确认 Node.js 和 npm 已安装。' }));
-    child.once('exit', (code, signal) => resolve({ code: code ?? 1, message: signal ? '操作已中断。已写入的检查点仍可用于继续任务。' : '' }));
+    child.once('exit', (code, signal) => {
+      const interrupted = ['SIGINT', 'SIGTERM'].includes(signal) || [0xC000013A, -1073741510].includes(code);
+      resolve({ code: interrupted ? 130 : code ?? 1, message: interrupted || signal ? '操作已中断。已写入的检查点仍可用于继续任务。' : '' });
+    });
   });
 }
 
@@ -121,7 +124,7 @@ export async function main(args = process.argv.slice(2)) {
       const result = await runProcess(process.execPath, [join(packageRoot, 'src', 'cli.mjs'), ...args]);
       if (result.message) console.log(result.message);
       if (result.code === 2) console.log('本轮已暂停或仍有待确认内容，请查看上方说明；已有资料不会被清空。');
-      else if (result.code !== 0) console.log(`操作未完成（退出码 ${result.code}），请查看上方原因。窗口会保持打开。`);
+      else if (result.code !== 0 && result.code !== 130) console.log(`操作未完成（退出码 ${result.code}），请查看上方原因。窗口会保持打开。`);
     }
   } finally { process.removeListener('SIGINT', keepMenu); }
 }

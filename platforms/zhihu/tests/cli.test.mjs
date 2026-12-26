@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdir, mkdtemp, rm, writeFile, readFile, access } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile, readFile, access, readdir } from 'node:fs/promises';
 import { resolve, relative, isAbsolute, sep, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
@@ -11,6 +11,16 @@ import { createCrawlState, crawl } from '../src/crawler.mjs';
 import { createOverrides, applyRelation, materializeRelations } from '../src/relations.mjs';
 import { memberUrl, collectionUrl, detailUrl, rootCommentsUrl, questionUrl } from '../src/api.mjs';
 import { activitiesUrl, foldersUrl, folderItemsUrl } from '../src/activity-api.mjs';
+import { compactZhihuView } from '../src/gonglun-compact.mjs';
+
+function assertCompactSource(native, archive) {
+  const expected = compactZhihuView(archive);
+  assert.equal(native.zhihu, undefined);
+  assert.deepEqual(native.source, expected.source);
+  const byId = new Map(native.messages.map(message => [message.id, message]));
+  const bodyParts = message => message.parts.filter(part => !['relation', 'display'].includes(part.type));
+  for (const message of expected.messages) if (/^zhihu:(item|comment|question):/.test(message.id)) assert.deepEqual(bodyParts(byId.get(message.id)), bodyParts(message));
+}
 
 const runFile = promisify(execFile);
 const packageRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -191,8 +201,8 @@ test('offline export prefers reviewed history and preserves it through native-fi
   assert.equal(result.code, 0, result.text);
   const content = await readFile(join(out, 'gonglun.json'), 'utf8'), data = JSON.parse(content);
   assert.equal(data.format, 'gonglun-view-3');
-  assert.deepEqual(data.zhihu.archive, original);
-  assert.deepEqual(data.zhihu.overrides.revisions, overrides.revisions);
+  assertCompactSource(data, original);
+  assert.deepEqual(data.messages.map(message => message.parts), compactZhihuView(reviewed).messages.map(message => message.parts));
   assert.match(content, /\n  "format":/);
   assert.ok(content.endsWith('\n'));
   assert.equal(JSON.parse(await readFile(join(out, 'missing-content.json'), 'utf8')).entries[0].id, '10');
@@ -202,9 +212,8 @@ test('offline export prefers reviewed history and preserves it through native-fi
   const again = await cli(['export', '--out', another, '--input', join(out, 'gonglun.json'), '--session', session]);
   assert.equal(again.code, 0, again.text);
   const reopened = JSON.parse(await readFile(join(another, 'gonglun.json'), 'utf8'));
-  assert.deepEqual(reopened.zhihu.archive, data.zhihu.archive);
-  assert.deepEqual(reopened.zhihu.overrides, data.zhihu.overrides);
-  assert.deepEqual(reopened.zhihu.localOperations, data.zhihu.localOperations);
+  assert.deepEqual(reopened.source, data.source);
+  assert.equal(reopened.zhihu, undefined);
   assert.deepEqual(reopened.messages, data.messages);
   assert.equal(await readFile(join(out, 'gonglun.json'), 'utf8'), content);
   await assert.rejects(access(session), { code: 'ENOENT' });
@@ -265,12 +274,12 @@ test('crawl infers the saved account and automatically exports paused and comple
   assert.equal(paused.pauseReason, 'request-budget');
   assert.equal(paused.archive.items.length, 1);
   assert.equal(paused.queue.length, 1);
-  assert.equal(JSON.parse(await readFile(join(out, 'gonglun.json'), 'utf8')).zhihu.archive.items.length, 1);
+  assert.equal(JSON.parse(await readFile(join(out, 'gonglun.json'), 'utf8')).messages.filter(message => message.id.startsWith('zhihu:item:')).length, 1);
   const resumed = await cli(['crawl', '--interval', '1000', '--out', out, '--session', session], packageRoot, network.nodeArgs);
   assert.equal(resumed.code, 0, resumed.text);
   const done = JSON.parse(await readFile(join(out, 'checkpoint.json'), 'utf8'));
   assert.equal(done.status, 'complete'); assert.equal(done.result, 'complete');
-  assert.deepEqual(JSON.parse(await readFile(join(out, 'gonglun.json'), 'utf8')).zhihu.archive, done.archive);
+  assertCompactSource(JSON.parse(await readFile(join(out, 'gonglun.json'), 'utf8')), done.archive);
   const requests = await network.calls();
   assert.equal(requests.filter(url => url === memberUrl(crawlToken)).length, 1);
   assert.equal(requests.filter(url => url === detailUrl('article', '20')).length, 1);
@@ -289,7 +298,27 @@ test('authentication failure still exposes the saved checkpoint in a native view
   assert.equal(result.code, 1, result.text);
   assert.match(result.text, /403/); assert.match(result.text, /仍可阅览/);
   assert.equal(await readFile(join(out, 'checkpoint.json'), 'utf8'), source);
-  assert.deepEqual(JSON.parse(await readFile(join(out, 'gonglun.json'), 'utf8')).zhihu.archive, state.archive);
+  assertCompactSource(JSON.parse(await readFile(join(out, 'gonglun.json'), 'utf8')), state.archive);
+  assert.deepEqual(await network.calls(), ['https://www.zhihu.com/api/v4/me']);
+});
+
+test('a checkpoint replacement failure exits visibly, retains the durable checkpoint and complete recovery bytes, and releases the task lock', async t => {
+  const { directory, out, session } = await sandbox(t), network = await mockNetwork(directory, session);
+  await mkdir(out, { recursive: true });
+  const state = createCrawlState({ token: crawlToken, types: ['article'] });
+  state.owner = crawlOwner; state.archive = articleArchive(); state.status = 'paused';
+  const checkpoint = join(out, 'checkpoint.json'), original = JSON.stringify(state);
+  await writeFile(checkpoint, original);
+  const preload = join(directory, 'fail-checkpoint-replacement.mjs');
+  await writeFile(preload, `import fs from 'node:fs/promises';\nimport { syncBuiltinESMExports } from 'node:module';\nimport { resolve } from 'node:path';\nconst original = fs.rename;\nfs.rename = async (from, to) => { if (resolve(String(to)) === ${JSON.stringify(resolve(checkpoint))}) throw Object.assign(new Error('INJECTED CHECKPOINT SHARING FAILURE'), { code: 'EPERM' }); return original(from, to); };\nsyncBuiltinESMExports();\n`);
+  const result = await cli(['crawl', '--out', out, '--session', session], packageRoot, [...network.nodeArgs, '--import', pathToFileURL(preload).href]);
+  assert.equal(result.code, 1, result.text); assert.match(result.text, /EPERM/); assert.match(result.text, /完整临时文件已保留/);
+  assert.match(result.text, /没有删除或清空旧文件/);
+  assert.equal(await readFile(checkpoint, 'utf8'), original);
+  const temporary = (await readdir(out)).filter(name => name.startsWith('checkpoint.json.') && name.endsWith('.tmp'));
+  assert.equal(temporary.length, 1);
+  assert.deepEqual(JSON.parse(await readFile(join(out, temporary[0]), 'utf8')), state);
+  await assert.rejects(access(join(out, 'crawl.lock')), { code: 'ENOENT' });
   assert.deepEqual(await network.calls(), ['https://www.zhihu.com/api/v4/me']);
 });
 
@@ -304,7 +333,7 @@ test('a missing checkpoint never clears previously captured source versions', as
   const current = JSON.parse(await readFile(join(out, 'checkpoint.json'), 'utf8'));
   assert.equal(current.status, 'paused');
   assert.deepEqual(current.archive.items[0].versions.map(value => value.text), ['OLD STRUCTURAL FIXTURE', 'NEW STRUCTURAL FIXTURE']);
-  assert.deepEqual(JSON.parse(await readFile(join(out, 'gonglun.json'), 'utf8')).zhihu.archive, current.archive);
+  assertCompactSource(JSON.parse(await readFile(join(out, 'gonglun.json'), 'utf8')), current.archive);
 });
 
 test('completed checkpoints regenerate native files without login and invalid budgets do not change saved state', async t => {
@@ -360,7 +389,7 @@ test('retry-missing refreshes only question context through the owner answers li
   assert.equal(next.archive.questions[0].text, 'OBSERVED QUESTION FIXTURE');
   assert.deepEqual(next.archive.comments, beforeComments);
   assert.deepEqual(await network.calls(), ['https://www.zhihu.com/api/v4/me', lookup]);
-  assert.deepEqual(JSON.parse(await readFile(join(out, 'gonglun.json'), 'utf8')).zhihu.archive, next.archive);
+  assertCompactSource(JSON.parse(await readFile(join(out, 'gonglun.json'), 'utf8')), next.archive);
   const conflict = await cli(['crawl', '--retry-missing', '--refresh', '--out', out, '--session', session], packageRoot, network.nodeArgs);
   assert.equal(conflict.code, 1); assert.match(conflict.text, /不能同时/);
   assert.equal((await network.calls()).length, 2, 'invalid combinations must not trigger authentication or requests');
@@ -410,8 +439,9 @@ test('incremental CLI checks complete lists without reloading unchanged comments
   assert.deepEqual(next.archive.comments, original.archive.comments);
   assert.deepEqual((await network.calls()), ['https://www.zhihu.com/api/v4/me', memberUrl(crawlToken), collectionUrl(crawlToken, 'article')]);
   const native = JSON.parse(await readFile(join(out, 'gonglun.json'), 'utf8'));
-  assert.deepEqual(native.zhihu.localOperations, reviewed.zhihu.localOperations);
-  assert.equal(native.zhihu.archive.captures.at(-1).coverage.complete, false, 'reused comments are not freshly verified');
+  assert.equal(native.zhihu, undefined);
+  for (const message of reviewed.messages) if (message.id.startsWith('zhihu:added:')) assert.deepEqual(native.messages.find(value => value.id === message.id)?.parts, message.parts);
+  assert.equal(next.archive.captures.at(-1).coverage.complete, false, 'reused comments are not freshly verified');
 });
 
 test('activity and collection commands preserve foreign authors, source events and scoped offline output', async t => {
@@ -434,11 +464,11 @@ test('activity and collection commands preserve foreign authors, source events a
     assert.equal(state.scope, scope); assert.equal(state.archive.items[0].author.id, target.author.id);
     assert.equal(state.archive.activitySource.events.length, 1);
     const native = JSON.parse(await readFile(join(targetDirectory, 'gonglun.json'), 'utf8'));
-    assert.equal(native.zhihu.archive.activitySource.scope, scope);
+    assert.equal(native.source.scope, scope);
     assert.equal(native.messages.some(message => message.relationType === 'AGREE'), false);
     const offline = await cli(['export', '--out', targetDirectory, '--session', join(directory, 'no-offline-login.json')]);
     assert.equal(offline.code, 0, offline.text);
-    assert.equal(JSON.parse(await readFile(join(targetDirectory, 'gonglun.json'), 'utf8')).zhihu.archive.activitySource.events.length, 1);
+    assert.equal(JSON.parse(await readFile(join(targetDirectory, 'gonglun.json'), 'utf8')).messages.filter(message => message.id.startsWith('zhihu:event:')).length, 1);
   }
   const conflict = await cli(['crawl', '--out', join(out, 'activities'), '--session', session]);
   assert.equal(conflict.code, 1); assert.match(conflict.text, /不是本人作品/);
@@ -452,4 +482,60 @@ test('new menu flags reject unsafe scope changes before touching sessions or che
     assert.equal(result.code, 1, result.text);
     await assert.rejects(access(join(out, 'checkpoint.json')), { code: 'ENOENT' });
   }
+});
+
+test('activity status, reports and offline export include committed journal pages before snapshot compaction', async t => {
+  const { out, session } = await sandbox(t);
+  const { createActivityCrawlState, crawlActivity } = await import('../src/activity-crawler.mjs');
+  const { openCheckpointStore } = await import('../src/checkpoint-store.mjs');
+  const actor = { id: crawlOwner.id, url_token: crawlToken, name: crawlOwner.name };
+  const page = data => ({ data, paging: { is_end: true } });
+  const source = new Map([[memberUrl(crawlToken), actor], [activitiesUrl(crawlToken), page([{ id: '100', actor, verb: 'SOURCE',
+    target: { id: '88', type: 'article', author: actor, content: '', comment_count: 1 } }])],
+    [rootCommentsUrl('article', '88'), page([{ id: '90', content: '', child_comment_count: 0 }])]]);
+  const transport = { request: async url => { assert.ok(source.has(url)); return source.get(url); } };
+  const legacy = await crawlActivity(createActivityCrawlState({ token: crawlToken, scope: 'activities' }), { transport, maxRequests: 2 });
+  await mkdir(out, { recursive: true }); await writeFile(join(out, 'checkpoint.json'), JSON.stringify(legacy));
+  const store = await openCheckpointStore(join(out, 'checkpoint.json')); await store.save(store.state);
+  await crawlActivity(store.state, { transport, onCheckpoint: next => store.save(next) });
+  assert.equal(JSON.parse(await readFile(join(out, 'checkpoint.json'), 'utf8')).archive.comments.length, 0);
+  const log = await readFile(join(out, 'checkpoint.journal.ndjson'), 'utf8'); assert.ok(log.length);
+  const status = await cli(['status', '--out', out, '--session', session]);
+  assert.equal(status.code, 0, status.text); assert.match(status.text, /评论.*1/);
+  const report = await cli(['report', '--out', out, '--session', session]); assert.equal(report.code, 0, report.text);
+  const exported = await cli(['export', '--out', out, '--session', session]); assert.equal(exported.code, 0, exported.text);
+  const native = JSON.parse(await readFile(join(out, 'gonglun.json'), 'utf8'));
+  assert.equal(native.messages.filter(message => message.id.startsWith('zhihu:comment:')).length, 1);
+  assert.equal(await readFile(join(out, 'checkpoint.journal.ndjson'), 'utf8'), log);
+});
+
+test('Ctrl+C reports a durable pause, ignores repeated signals during cleanup and resumes the retained task', async t => {
+  const { directory, out, session } = await sandbox(t);
+  const actor = { id: crawlOwner.id, url_token: crawlToken, name: crawlOwner.name };
+  const page = data => ({ data, paging: { is_end: true } });
+  const extra = {
+    [activitiesUrl(crawlToken)]: { body: page([{ id: '100', actor, verb: 'SOURCE',
+      target: { id: '88', type: 'article', author: actor, content: '', comment_count: 1 } }]) },
+    [rootCommentsUrl('article', '88')]: { body: page([{ id: '90', content: '', child_comment_count: 0 }]) },
+  };
+  let network = await mockNetwork(directory, session, { extra });
+  const preload = join(directory, 'mock-network.mjs'), original = await readFile(preload, 'utf8');
+  await writeFile(preload, original.replace(' const fixture = fixtures[String(url)];',
+    ` if (String(url) === ${JSON.stringify(rootCommentsUrl('article', '88'))}) { process.emit('SIGINT'); if (!process.listenerCount('SIGINT')) process.exit(77); process.emit('SIGINT'); throw new Error('STRUCTURAL CANCELLED REQUEST'); }\n const fixture = fixtures[String(url)];`));
+  const stopped = await cli(['activities', '--interval', '1000', '--out', out, '--session', session], packageRoot, network.nodeArgs);
+  assert.equal(stopped.code, 0, stopped.text);
+  assert.match(stopped.text, /正在保存进度并退出/); assert.match(stopped.text, /进度已保存，采集已暂停/);
+  assert.equal(stopped.text.match(/正在保存进度并退出/g).length, 1);
+  assert.doesNotMatch(stopped.text.slice(stopped.text.indexOf('正在保存进度并退出')), /正在采集/);
+  const paused = JSON.parse(await readFile(join(out, 'checkpoint.json'), 'utf8'));
+  assert.equal(paused.status, 'paused'); assert.equal(paused.pauseReason, 'aborted'); assert.equal(paused.lastError, null);
+  assert.equal(paused.queue[0].kind, 'root-comments');
+  await assert.rejects(access(join(out, 'crawl.lock')), { code: 'ENOENT' });
+  await assert.rejects(access(join(out, 'gonglun.json')), { code: 'ENOENT' });
+  network = await mockNetwork(directory, session, { extra });
+  const resumed = await cli(['activities', '--interval', '1000', '--out', out, '--session', session], packageRoot, network.nodeArgs);
+  assert.equal(resumed.code, 0, resumed.text);
+  const done = JSON.parse(await readFile(join(out, 'checkpoint.json'), 'utf8'));
+  assert.equal(done.archive.comments.length, 1); assert.equal(done.result, 'complete');
+  assert.equal((await network.calls()).filter(url => url === activitiesUrl(crawlToken)).length, 1);
 });

@@ -5,7 +5,9 @@ import { resolve, join, basename, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { realpath } from 'node:fs/promises';
 import { readJSON, writeJSON } from './storage.mjs';
+import { readCheckpoint } from './checkpoint-store.mjs';
 import { loadViewAdapter } from './crawl-export.mjs';
+import { compactZhihuView, isCompactZhihuView, validateCompactZhihuView } from './gonglun-compact.mjs';
 
 const TYPES = ['answer', 'article', 'pin'];
 const list = value => Array.isArray(value) ? value : [];
@@ -273,6 +275,20 @@ export async function auditCrawl({ checkpoint, archive = checkpoint?.archive, st
   else {
     try {
       adapter ||= await loadViewAdapter();
+      if (isCompactZhihuView(native)) {
+        const actual = validateCompactZhihuView(native), actualById = new Map(actual.messages.map(message => [message.id, message]));
+        const rebuilt = adapter.prepareZhihuForViewing(overrides ? { format: 'gonglun-zhihu-reviewed', version: 2, archive, overrides } : archive);
+        const expected = compactZhihuView(rebuilt);
+        if (!equal(actual.source, expected.source)) add('native-source-identity-mismatch', 'error');
+        const body = message => message && { id: message.id, authorId: message.authorId,
+          parts: message.parts.filter(part => !['relation', 'display'].includes(part.type)) };
+        for (const message of expected.messages) if (/^zhihu:(item|comment|question):/.test(message.id) && !equal(body(message), body(actualById.get(message.id)))) add('native-message-projection-mismatch', 'error', { messageId: message.id });
+        nativeAudit.messages = actual.messages.length;
+        nativeAudit.sourceMessages = actual.messages.filter(message => /^zhihu:(item|comment|question):/.test(message.id)).length;
+        nativeAudit.generatedCategories = actual.messages.filter(message => message.id.startsWith('zhihu:type:')).length;
+        nativeAudit.localOperations = null;
+        nativeAudit.status = findings.slice(sourceFindings).some(value => value.severity !== 'info') ? 'invalid' : 'complete';
+      } else {
       if (native.format !== 'gonglun-view-3' || !Array.isArray(native.messages) || !native.zhihu) throw new Error('not-native');
       if (!equal(native.zhihu.archive, archive)) add('native-source-archive-mismatch', 'error');
       const rebuilt = adapter.prepareZhihuForViewing(native);
@@ -306,6 +322,7 @@ export async function auditCrawl({ checkpoint, archive = checkpoint?.archive, st
       nativeAudit.corrections = rebuilt.zhihu.localOperations.messages.filter(value => value.relationType === 'CORRECT').length;
       nativeAudit.inactiveCorrections = Object.values(rebuilt.zhihu.byMessageId).filter(value => value.kind === 'local-correction' && value.active === false).length;
       nativeAudit.status = findings.slice(sourceFindings).some(value => value.severity !== 'info') ? 'invalid' : 'complete';
+      }
     } catch { nativeAudit.status = 'invalid'; add('native-validation-failed', 'error'); }
   }
   const nativeComplete = nativeAudit.status === 'complete';
@@ -337,12 +354,12 @@ async function main() {
   const { values } = parseArgs({ options: { dir: { type: 'string' }, out: { type: 'string' }, previous: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
   if (values.help || !values.dir) { console.log('离线完整性审计：node src/audit.mjs --dir <采集目录> [--previous <先前阅览文件>] [--out <派生审计报告.json>]\n默认只输出报告，不修改采集目录；不会访问网络。'); return; }
   const directory = resolve(values.dir), names = ['checkpoint.json', 'archive.json', 'gonglun.json', 'overrides.json'];
-  const [checkpoint, archive, native, overrides] = await Promise.all(names.map(name => readJSON(join(directory, name), null)));
+  const [checkpoint, archive, native, overrides] = await Promise.all(names.map(name => (name === 'checkpoint.json' ? readCheckpoint : readJSON)(join(directory, name), null)));
   const previousNative = values.previous ? await readJSON(resolve(values.previous)) : undefined;
   const report = await auditCrawl({ checkpoint, archive: checkpoint?.archive || archive, storedArchive: archive, native, overrides, previousNative });
   if (values.out) {
     const target = await physical(resolve(values.out));
-    const protectedNames = [...names, 'reviewed.json', 'archive.md', 'missing-content.json', 'session.json'];
+    const protectedNames = [...names, 'checkpoint.journal.ndjson', 'checkpoint.json.before-journal.json', 'reviewed.json', 'archive.md', 'missing-content.json', 'session.json'];
     const protectedPaths = await Promise.all([...protectedNames.map(name => join(directory, name)), ...(values.previous ? [resolve(values.previous)] : [])].map(physical));
     if (protectedPaths.includes(target) || protectedNames.includes(basename(target).toLowerCase())) throw new Error('审计报告不能覆盖原始资料、检查点、登录文件或阅览文件。');
     const existing = await readJSON(target, null);

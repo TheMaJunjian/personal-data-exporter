@@ -10,7 +10,9 @@ import { summarizeArchive } from './archive.mjs';
 import { buildMissingContentReport } from './missing-content.mjs';
 import { createApiTransport } from './transport.mjs';
 import { readJSON, writeJSON, writeAtomic, lockDirectory } from './storage.mjs';
-import { loadViewAdapter, prepareCrawlView, writeCrawlExports } from './crawl-export.mjs';
+import { readCheckpoint, openCheckpointStore } from './checkpoint-store.mjs';
+import { loadViewAdapter, prepareCrawlView, writeCrawlExports, serializeCrawlView } from './crawl-export.mjs';
+import { compactZhihuView, isCompactZhihuView } from './gonglun-compact.mjs';
 import { createHttpSession, isZhihuCookieDomain } from './http-session.mjs';
 import { createQuestionBrowserReader } from './question-browser.mjs';
 import { adoptBrowserSession } from './browser-session.mjs';
@@ -199,8 +201,9 @@ async function runCrawl(values, outputPath, sessionPath) {
   let attemptedExport = false;
   const exportSaved = async archive => { attemptedExport = true; return writeCrawlExports(outputPath, archive); };
   const controller = new AbortController();
-  const abort = () => { controller.abort(); void context?.dispose().catch(() => {}); console.log('正在保存进度并退出…'); };
-  process.once('SIGINT', abort);
+  const abort = () => { if (controller.signal.aborted) return; controller.abort(); void context?.dispose().catch(() => {}); console.log('正在保存进度并退出…'); };
+  process.on('SIGINT', abort);
+  process.on('SIGTERM', abort);
   try {
     let state = await readJSON(checkpointPath, null);
     if (state && state.format !== 'gonglun-zhihu-crawl') throw new Error('此目录不是本人作品采集，请使用对应的 collections 或 activities 操作，或选择其他目录。');
@@ -234,6 +237,7 @@ async function runCrawl(values, outputPath, sessionPath) {
       recoveredArchive = await readJSON(join(outputPath, 'archive.json'), null);
       if (!recoveredArchive) {
         const document = await readJSON(join(outputPath, 'reviewed.json'), null) || await readJSON(join(outputPath, 'gonglun.json'), null);
+        if (isCompactZhihuView(document)) throw new Error('精简阅览文件不含采集检查点，请保留 checkpoint.json 或 archive.json 以继续采集。');
         if (document) recoveredArchive = (await loadViewAdapter()).prepareZhihuForViewing(document).zhihu.archive;
       }
       if (recoveredArchive) {
@@ -312,17 +316,18 @@ async function runCrawl(values, outputPath, sessionPath) {
     }
     throw error;
   } finally {
-    process.removeListener('SIGINT', abort);
     await questionBrowser?.dispose().catch(() => {});
     await context?.dispose().catch(() => {});
     await release();
+    process.removeListener('SIGINT', abort);
+    process.removeListener('SIGTERM', abort);
   }
 }
 
 async function report(directory) {
   const release = await lockDirectory(directory);
   try {
-    const checkpoint = await readJSON(join(directory, 'checkpoint.json'), null);
+    const checkpoint = await readCheckpoint(join(directory, 'checkpoint.json'), null);
     const archive = checkpoint?.archive || await readJSON(join(directory, 'archive.json'), null);
     if (!archive) throw new Error('此目录没有可生成缺失清单的原始归档。');
     const value = buildMissingContentReport(archive);
@@ -338,12 +343,14 @@ async function runActivity(values, outputPath, sessionPath, scope) {
   const { createActivityCrawlState, crawlActivity } = await import('./activity-crawler.mjs');
   const checkpointPath = join(outputPath, 'checkpoint.json'), release = await lockDirectory(outputPath);
   const controller = new AbortController();
-  let context, savedState, attemptedExport = false, canExportSaved = false;
-  const abort = () => { controller.abort(); void context?.dispose().catch(() => {}); console.log('正在保存进度并退出…'); };
+  let context, savedState, checkpointStore, attemptedExport = false, canExportSaved = false;
+  const abort = () => { if (controller.signal.aborted) return; controller.abort(); void context?.dispose().catch(() => {}); console.log('正在保存进度并退出…'); };
   const exportSaved = async archive => { attemptedExport = true; return writeCrawlExports(outputPath, archive); };
-  process.once('SIGINT', abort);
+  process.on('SIGINT', abort);
+  process.on('SIGTERM', abort);
   try {
-    let state = await readJSON(checkpointPath, null);
+    checkpointStore = await openCheckpointStore(checkpointPath);
+    let state = checkpointStore.state;
     if (state && (state.format !== 'gonglun-zhihu-activity-crawl' || state.scope !== scope)) throw new Error('现有目录的采集范围不同，请为本人作品、收藏和动态使用各自的目录。');
     savedState = state;
     const maxRequests = values['max-requests'] !== undefined ? positiveInteger(values['max-requests'], '请求上限') : Infinity;
@@ -373,15 +380,24 @@ async function runActivity(values, outputPath, sessionPath, scope) {
     console.log(`关联作品${includeComments ? '及评论' : '正文'}会保留真实作者；采集中按 Ctrl+C 一次保存并暂停，再次选择同一操作继续。`);
     if (scope === 'activities') console.log('动态记录不是完整赞同清单；原始动作单独保存，不会转成公论赞同或积分。');
     if (!state || values.update && state.status === 'complete') state = createActivityCrawlState({ token, scope, includeComments, ...(state ? { baseline: state } : {}) });
-    const save = async next => { await writeJSON(checkpointPath, next); savedState = structuredClone(next); };
+    const save = async next => { await checkpointStore.save(next); savedState = next; };
     await save(state);
     let lastReport = 0;
     const result = await crawlActivity(state, { transport, onCheckpoint: save, signal: controller.signal, maxRequests,
       onProgress: progress => {
+        if (controller.signal.aborted || progress.status !== 'running') return;
         if (Date.now() - lastReport < 10000) return; lastReport = Date.now();
         console.log(`正在采集：已保存 ${progress.items} 篇／条作品、${progress.comments} 条评论、${progress.events} 条来源事件，待处理 ${progress.pending} 个任务。`);
       },
     });
+    await checkpointStore.save(result, { compact: true });
+    savedState = result;
+    if (controller.signal.aborted) {
+      showStatus(result);
+      console.log('进度已保存，采集已暂停；再次选择同一操作即可继续。');
+      console.log('阅览文件可稍后选择“离线生成公论阅览文件”更新。');
+      return;
+    }
     if (result.archive) await exportSaved(result.archive);
     if (!controller.signal.aborted) {
       const refreshed = await context.storageState();
@@ -393,15 +409,21 @@ async function runActivity(values, outputPath, sessionPath, scope) {
     else console.log('本轮尚未取得来源资料；已保存检查点，之后可继续。');
     if (result.result === 'partial' || result.lastError) process.exitCode = 2;
   } catch (error) {
-    if (canExportSaved && savedState?.archive && !attemptedExport) {
+    savedState = checkpointStore?.state || savedState;
+    if (controller.signal.aborted && error.code === 'aborted' && savedState) {
+      console.log('采集已停止；已保存的进度可在下次继续。');
+      return;
+    }
+    if (canExportSaved && savedState?.archive && !attemptedExport && !controller.signal.aborted) {
       try { await exportSaved(savedState.archive); console.log(`已保存资料仍可阅览：${join(outputPath, 'gonglun.json')}`); }
       catch (failure) { console.error(`检查点已保留；阅览文件未更新：${failure.message}`); }
     }
     throw error;
   } finally {
-    process.removeListener('SIGINT', abort);
     await context?.dispose().catch(() => {});
     await release();
+    process.removeListener('SIGINT', abort);
+    process.removeListener('SIGTERM', abort);
   }
 }
 
@@ -417,19 +439,24 @@ async function exportGonglun(values, directory) {
       input = await readJSON(inputPath);
     } else {
       const storedArchive = await readJSON(join(directory, 'archive.json'), null);
-      currentArchive = (await readJSON(join(directory, 'checkpoint.json'), null))?.archive || storedArchive;
+      currentArchive = (await readCheckpoint(join(directory, 'checkpoint.json'), null))?.archive || storedArchive;
       const reviewed = await readJSON(join(directory, 'reviewed.json'), null);
       input = reviewed || currentArchive;
       if (currentArchive) existing = { reviewed, gonglun: await readJSON(join(directory, 'gonglun.json'), null), overrides: await readJSON(join(directory, 'overrides.json'), null), archives: storedArchive ? [storedArchive] : [] };
     }
     if (!input) throw new Error('没有可导出的资料；请提供 --input 文件或包含 reviewed.json、archive.json、checkpoint.json 的目录。');
+    if (isCompactZhihuView(input) && !currentArchive) {
+      await writeAtomic(join(directory, 'gonglun.json'), `${JSON.stringify(compactZhihuView(input), null, 2)}\n`);
+      console.log('精简公论阅览文件已导出；采集完整性需使用原检查点另行核查。');
+      return;
+    }
     const adapter = await loadViewAdapter();
     const data = currentArchive ? prepareCrawlView(currentArchive, existing, adapter) : adapter.prepareZhihuForViewing(input);
-    const content = adapter.serializeZhihuViewingData(data);
+    const content = serializeCrawlView(data);
     const missing = buildMissingContentReport(data.zhihu.archive);
     await writeAtomic(join(directory, 'gonglun.json'), `${content.trimEnd()}\n`);
     await writeJSON(join(directory, 'missing-content.json'), missing);
-    console.log(`公论阅览文件已写入：${join(directory, 'gonglun.json')}；缺失清单：missing-content.json。原资料和调整日志已保留，没有发布到服务器。`);
+    console.log(`精简公论阅览文件已写入：${join(directory, 'gonglun.json')}；缺失清单：missing-content.json。检查点可继续用于增量更新，没有发布到服务器。`);
   } finally { await release(); }
 }
 
@@ -480,11 +507,11 @@ async function main() {
   if (command === 'crawl' && scope !== 'own') throw new Error('收藏请运行 collections，动态请运行 activities；crawl 只用于本人作品。');
   if (command === 'crawl') return runCrawl(values, outputPath, sessionPath);
   if (command === 'status' && values['all-scopes']) {
-    const states = await Promise.all(['own', 'collections', 'activities'].map(value => readJSON(join(value === 'own' ? outputPath : join(outputPath, value), 'checkpoint.json'), null)));
+    const states = await Promise.all(['own', 'collections', 'activities'].map(value => readCheckpoint(join(value === 'own' ? outputPath : join(outputPath, value), 'checkpoint.json'), null)));
     for (const [index, value] of states.entries()) { console.log(`\n${['本人作品', '收藏夹', '可见动态'][index]}：`); showStatus(value); }
     return;
   }
-  if (command === 'status') return showStatus(await readJSON(join(outputPath, 'checkpoint.json'), null));
+  if (command === 'status') return showStatus(await readCheckpoint(join(outputPath, 'checkpoint.json'), null));
   if (command === 'report') return report(outputPath);
   if (command === 'export') return exportGonglun(values, outputPath);
   if (command === 'review') return review(values, outputPath);

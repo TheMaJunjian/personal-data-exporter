@@ -9,6 +9,7 @@ import { auditCrawl } from '../src/audit.mjs';
 import { createCrawlState, crawl } from '../src/crawler.mjs';
 import { memberUrl, collectionUrl, rootCommentsUrl, childCommentsUrl } from '../src/api.mjs';
 import { loadViewAdapter } from '../src/crawl-export.mjs';
+import { compactZhihuView } from '../src/gonglun-compact.mjs';
 
 // Empty-body protocol fixtures only. No synthetic discussion is presented as source material.
 const adapter = await loadViewAdapter();
@@ -30,6 +31,17 @@ async function fixture() {
 }
 const nativeFile = state => JSON.parse(adapter.serializeZhihuViewingData(adapter.prepareZhihuForViewing(state.archive)));
 const codes = report => report.findings.map(value => value.code);
+
+test('compact exports can be audited against the separate checkpoint without an embedded archive', async () => {
+  const checkpoint = await fixture(), native = compactZhihuView(nativeFile(checkpoint));
+  const report = await auditCrawl({ checkpoint, native });
+  assert.equal(report.nativeComplete, true, JSON.stringify(report.findings));
+  assert.equal(report.accountComplete, true);
+  assert.equal(report.native.localOperations, null);
+  const item = native.messages.find(message => message.id.startsWith('zhihu:item:'));
+  item.parts.find(part => part.type === 'text').text = 'STRUCTURAL TAMPERING';
+  assert.equal((await auditCrawl({ checkpoint, native })).nativeComplete, false);
+});
 
 test('a fully captured account passes independent counts, scopes, reply paths and native preservation checks', async () => {
   const checkpoint = await fixture(), native = nativeFile(checkpoint), before = JSON.stringify({ checkpoint, native });

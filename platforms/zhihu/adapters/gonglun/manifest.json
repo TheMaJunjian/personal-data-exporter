@@ -1,16 +1,123 @@
 {
   "format": "personal-data-exporter-gonglun-adapter",
   "version": 1,
-  "snapshotSha256": "4f697cc4c514be23ea54af5f8c89442b504eaabd1e3883c35f1fa9e297067705",
+  "snapshotSha256": "6696f427f692be75934fc52fc6311be4180b169e005c4f064fc611c76fe3ae29",
   "sourceProject": "Gonglun",
   "sourceRevision": null,
-  "sourceState": "migrated-runtime-snapshot",
-  "sourceInputs": [],
+  "sourceState": "explicit-source-build",
+  "sourceInputs": [
+    {
+      "path": "frontend/src/pages/workbench/model/homeFilter.ts",
+      "sha256": "002ad2944714483600fac52041864ed86f597e1d544fd42e0f8dd59d90c3c2fd"
+    },
+    {
+      "path": "frontend/src/types/index.ts",
+      "sha256": "01d10433968cebce534e1844f53f8ff492350ae7cb5f87c123016c4eb71c77a0"
+    },
+    {
+      "path": "frontend/src/utils/cardWidth.ts",
+      "sha256": "f9b06816b8f9da184985eb39b06cf948b7ab65ddeb438e605ffd761306d00e87"
+    },
+    {
+      "path": "frontend/src/utils/discussionOrder.ts",
+      "sha256": "0bf6d040da1ea603d58be0bb1aea9e8a1e46242c4850ea4f748d8e4ebab73cd7"
+    },
+    {
+      "path": "frontend/src/utils/layout.ts",
+      "sha256": "967cfb311101d71aff238d2b243a4dc50348be5614cb9c57d124aca811ff49d4"
+    },
+    {
+      "path": "frontend/src/utils/modelBridge.ts",
+      "sha256": "54f8cf872d9d098f40501d16ddbbdfbaa39d1d3a5549dac36c1db99431b1b102"
+    },
+    {
+      "path": "frontend/src/utils/zhihuActivities.ts",
+      "sha256": "823a0f7c563acb08d952f5aca547d55fd6106738138f0498eb9d4c19b272b031"
+    },
+    {
+      "path": "frontend/src/utils/zhihuArchive.ts",
+      "sha256": "9762e89b21906eb08e6c8e5e72543f8ca6b05ac48679917c644657e603d1c7b7"
+    },
+    {
+      "path": "frontend/src/utils/zhihuCorrections.ts",
+      "sha256": "f0c6e0dabb07d2e896ad42a7433d6e33599cd2d0ed27395dc3fb92cdd217a592"
+    },
+    {
+      "path": "frontend/src/utils/zhihuGonglunExport.ts",
+      "sha256": "67266138e7597a59e70be35d79e3d733c852e3a92f7f29af977d17b9c3b28c69"
+    },
+    {
+      "path": "frontend/src/utils/zhihuLocalModel.ts",
+      "sha256": "4c7176f5c7373b60a68dd364652dad46bd42b30c4a77957a83f69661f37a9573"
+    },
+    {
+      "path": "frontend/src/utils/zhihuRelations.mjs",
+      "sha256": "a3ea687c48246b9f8434688eaeac96511c9d63b3c0d0b5e2de2e830f00bf85d8"
+    },
+    {
+      "path": "packages/core/src/annotations.ts",
+      "sha256": "b820a050adf672f261303b96381b962b7c54491e63f98c5e8f4293d81b142042"
+    },
+    {
+      "path": "packages/core/src/archive-update.ts",
+      "sha256": "0fc5173d955c0e2f45bc0dd83c9d1aa37b799eb88239d7be19fdde46a15e25ca"
+    },
+    {
+      "path": "packages/core/src/body-versions.ts",
+      "sha256": "c4b6a000a21578532f4decb131d4d193936103f912d884f19cd1101d19003221"
+    },
+    {
+      "path": "packages/core/src/conversion-failure.ts",
+      "sha256": "76e0d36a76eec5d2b0c4079ab02816acecc8413fe34f6d8679dafca866e8a5d6"
+    },
+    {
+      "path": "packages/core/src/display-dependency.ts",
+      "sha256": "a4dc9e547b1f0ff531a464be914517c96e40f6b37f675827a6bc663a28453360"
+    },
+    {
+      "path": "packages/core/src/index.ts",
+      "sha256": "dd9065075c2ea47803117b7e28616553dd090b799fdd4ea2ed615be5c9b99c00"
+    },
+    {
+      "path": "packages/core/src/membership.ts",
+      "sha256": "3eba32bef6b5098efdc8ce46d4a66379467240ce1039820de384542331041935"
+    },
+    {
+      "path": "packages/core/src/model.ts",
+      "sha256": "eb3793bdeea0770ffdd0894de2c8fa5cc70d7dd90d5c30d92ceebffbc0cf4244"
+    },
+    {
+      "path": "packages/core/src/replay.ts",
+      "sha256": "c37a8cf5f4b88879e43579363d31cbf604977ff3b428185a0aa5eed00944d10f"
+    },
+    {
+      "path": "packages/core/src/snapshot-transport.ts",
+      "sha256": "6402b9d74ebf9bb9214b1b7107ea7ec2ac6373afb532ea6b62f796c76083249b"
+    },
+    {
+      "path": "packages/core/src/types.ts",
+      "sha256": "2104fce213ea1737102617b3e52a449d808ded2fb6d36ddba9b7f4f70a526cbd"
+    },
+    {
+      "path": "packages/core/src/usage-rewards.ts",
+      "sha256": "cc783df88f26940db9b49c02914b518dabed94a517ea08fd3a44fa108711ad36"
+    },
+    {
+      "path": "packages/core/src/workbench.ts",
+      "sha256": "523ee1415b778ef568d4ce39a534b33d3012f2b9d7930ad458c5237ab39054d6"
+    }
+  ],
+  "build": {
+    "esbuild": "0.25.12",
+    "platform": "neutral",
+    "target": "es2022",
+    "format": "esm"
+  },
   "exports": [
     "prepareZhihuForViewing",
     "serializeZhihuViewingData"
   ],
   "outputFormat": "gonglun-view-3",
   "outputFormatVersion": 5,
-  "notice": "迁移时固定的已验证自包含 ESM 适配器；来源为公论开发工作区生成物，未宣称对应某个已发布提交。此快照即独立构建输入。"
+  "notice": "该快照由显式指定源码构建；sourceInputs 是实际输入指纹，不把未提交源码冒充某个发布版本。"
 }

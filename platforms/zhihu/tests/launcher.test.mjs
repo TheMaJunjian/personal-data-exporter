@@ -92,6 +92,16 @@ test('menu account actions are separate and child failures preserve an actionabl
   assert.equal(partial.code, 2);
 });
 
+test('Windows control-C exit codes and interrupt signals are reported as interruption instead of an unexplained failure', async () => {
+  for (const [code, signal] of [[3221225786, null], [-1073741510, null], [null, 'SIGINT']]) {
+    const result = await runProcess('node', [], { spawnProcess: () => {
+      const child = new EventEmitter(); queueMicrotask(() => child.emit('exit', code, signal)); return child;
+    } });
+    assert.equal(result.code, 130); assert.match(result.message, /操作已中断/);
+    assert.doesNotMatch(result.message, /已保存成功/);
+  }
+});
+
 test('saved account display is allowlisted, refreshed each time and never claims the login is valid', async t => {
   const directory = await temporary(t);
   const missing = await readSavedAccount(directory);
@@ -128,8 +138,11 @@ test('damaged account files expose only the relogin instruction, never JSON or e
 });
 
 function batch(path, env = process.env, input = '0\r\n') {
+  // Spreading process.env into a plain object loses Windows' case-insensitive lookup.
+  // Resolve the command interpreter before the missing-Node fixture empties PATH.
+  const shell = process.env.ComSpec || join(process.env.SystemRoot, 'System32', 'cmd.exe');
   return new Promise((accept, reject) => {
-    const process = spawn(env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `""${path}" --window"`], { env, windowsHide: true, windowsVerbatimArguments: true });
+    const process = spawn(shell, ['/d', '/s', '/c', `""${path}" --window"`], { env, windowsHide: true, windowsVerbatimArguments: true });
     let text = '';
     const timer = setTimeout(() => { process.kill(); reject(new Error('Launcher worker did not finish its structural test')); }, 10000);
     process.stdout.on('data', value => { text += value.toString(); }); process.stderr.on('data', value => { text += value.toString(); });

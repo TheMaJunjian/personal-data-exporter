@@ -1,6 +1,6 @@
-// Generated from Gonglun viewer sources by scripts/build-view-adapter.mjs. Do not edit directly.
+// Generated Gonglun viewer adapter; source and compatibility metadata: adapters/gonglun/manifest.json.
 
-// ../../frontend/src/types/index.ts
+// frontend/src/types/index.ts
 var CLEAN_MESSAGE_TYPES = [
   ["TEXT", "\u6587\u672C"],
   ["CLASSIFY", "\u5206\u7C7B"],
@@ -28,7 +28,7 @@ var CLEAN_MESSAGE_TYPES = [
   ["ROUND_RESULT", "\u7ED3\u7B97\u7ED3\u679C"]
 ];
 
-// ../../frontend/src/pages/workbench/model/homeFilter.ts
+// frontend/src/pages/workbench/model/homeFilter.ts
 function isHomeFilterMode(value) {
   if (value === null || ["read-self", "read-related", "unread-related", "unread-other"].includes(String(value))) return true;
   if (!value || typeof value !== "object") return false;
@@ -36,7 +36,138 @@ function isHomeFilterMode(value) {
   return ["all", "self", "related", "following"].includes(item.scope) && ["all", "pending", "confirmed"].includes(item.status);
 }
 
-// ../../packages/core/src/membership.ts
+// packages/core/src/body-versions.ts
+var referenceVersion = (context) => context && "version" in context ? context.version : void 0;
+function bodyVersion(messageId, revision = 1, corrections = []) {
+  const unique = /* @__PURE__ */ new Map();
+  for (const correction of corrections) {
+    const previous = unique.get(correction.messageId);
+    if (previous && (previous.revision !== correction.revision || previous.kind !== correction.kind)) throw new Error("\u66F4\u6B63\u7248\u672C\u91CD\u590D\u4E14\u4E0D\u4E00\u81F4");
+    unique.set(correction.messageId, { ...correction });
+  }
+  return { format: 2, messageId, revision, corrections: [...unique.values()].sort((a, b) => a.messageId.localeCompare(b.messageId)) };
+}
+function bodyVersionKey(version) {
+  const value = bodyVersion(version.messageId, version.revision, version.corrections);
+  return `body:2:${JSON.stringify([value.messageId, value.revision, value.corrections.map((c) => [c.messageId, c.revision, c.kind])])}`;
+}
+var meaningVersion = (version) => bodyVersion(version.messageId, version.revision, version.corrections.filter((c) => c.kind === "MEANING"));
+var meaningVersionKey = (version) => bodyVersionKey(meaningVersion(version)).replace(/^body:/, "meaning:");
+function contextKey(context) {
+  return context.kind === "BODY" ? bodyVersionKey(context.version) : context.kind === "MEANING" ? meaningVersionKey(context.version) : context.kind;
+}
+var readable = (part) => part.type === "text" ? part.text : part.type === "code" ? part.source : part.type === "web" ? part.excerpt || part.url : void 0;
+var text = (message) => message.parts.flatMap((part) => {
+  const value = readable(part);
+  return value === void 0 ? [] : [value];
+}).join("\n");
+function materializeBodyVersion(version, resolve) {
+  const normalized = bodyVersion(version.messageId, version.revision, version.corrections), base = resolve(normalized.messageId, normalized.revision);
+  if (!base || base.revision !== normalized.revision) throw new Error("\u6B63\u6587\u57FA\u7840\u7248\u672C\u4E0D\u5B58\u5728");
+  const before = text(base), changes = [];
+  for (const entry of normalized.corrections) {
+    const correction = resolve(entry.messageId, entry.revision);
+    if (!correction || correction.revision !== entry.revision) throw new Error("\u66F4\u6B63\u7248\u672C\u4E0D\u5B58\u5728");
+    const data = Object.assign({}, ...correction.parts.flatMap((part) => part.type === "data" && part.value && typeof part.value === "object" && !Array.isArray(part.value) ? [part.value] : []));
+    const relation = correction.parts.find((part) => part.type === "relation" && part.relation === "correct");
+    const targets = relation?.type === "relation" ? relation.roles.target : void 0;
+    const target = targets?.[0]?.reference;
+    const after = correction.parts.find((part) => part.id === "corrected-body" && part.type === "text");
+    if (targets?.length !== 1 || !target || target.messageId !== base.id || target.revision !== base.revision || !target.partId || target.memberId || data.localCorrectionApplicable === false || data.correctionKind === "WIDTH" || (data.correctionKind ?? "TEXT") !== entry.kind || after?.type !== "text" || data.correctionBeforeContent !== before) throw new Error("\u66F4\u6B63\u4E0D\u5C5E\u4E8E\u8BE5\u6B63\u6587\u57FA\u7840\u7248\u672C");
+    let offset = 0, found = false;
+    for (const part of base.parts) {
+      const value = readable(part);
+      if (value === void 0) continue;
+      if (part.id === target.partId) {
+        const { start, end } = target.range ?? { start: 0, end: value.length };
+        if (start < 0 || end < start || end > value.length || target.path?.some((key2) => !["text", "source", "excerpt"].includes(String(key2)))) throw new Error("\u66F4\u6B63\u5730\u5740\u4E0D\u5339\u914D");
+        const prefix = before.slice(0, offset + start), suffix = before.slice(offset + end);
+        if (!after.text.startsWith(prefix) || !after.text.endsWith(suffix) || after.text.length < prefix.length + suffix.length) throw new Error("\u66F4\u6B63\u8303\u56F4\u4E0E\u6B63\u6587\u4E0D\u4E00\u81F4");
+        const change = { partId: part.id, start, end, replacement: after.text.slice(prefix.length, after.text.length - suffix.length) };
+        if (changes.some((other) => other.partId === change.partId && (change.start < other.end && change.end > other.start || change.start === other.start && change.end === other.end))) throw new Error("\u6B63\u6587\u66F4\u6B63\u76F8\u4E92\u51B2\u7A81");
+        changes.push(change);
+        found = true;
+        break;
+      }
+      offset += value.length + 1;
+    }
+    if (!found) throw new Error("\u66F4\u6B63\u90E8\u4EF6\u4E0D\u5B58\u5728");
+  }
+  return { ...base, parts: base.parts.map((part) => {
+    let value = readable(part);
+    if (value === void 0) return part;
+    for (const change of changes.filter((change2) => change2.partId === part.id).sort((a, b) => b.start - a.start)) value = value.slice(0, change.start) + change.replacement + value.slice(change.end);
+    return part.type === "text" ? { ...part, text: value } : part.type === "code" ? { ...part, source: value } : part.type === "web" ? { ...part, excerpt: value } : part;
+  }) };
+}
+function scopedReferenceKey(reference, legacy) {
+  const context = reference.context;
+  if (!context || context.kind === "UNKNOWN" || context.kind === "MESSAGE") return JSON.stringify(legacy);
+  if (context.kind === "CORRECTION") return JSON.stringify([reference.messageId, reference.revision ?? null, null, null, [], null, "CORRECTION:2"]);
+  return JSON.stringify([...legacy, contextKey(context)]);
+}
+
+// packages/core/src/model.ts
+function relations(message) {
+  return message.parts.filter((p) => p.type === "relation");
+}
+function referenceKey(reference) {
+  return scopedReferenceKey(reference, [reference.messageId, reference.revision ?? null, reference.partId ?? null, reference.memberId ?? null, reference.path ?? [], reference.range ?? null]);
+}
+function resolveReference(reference, resolver) {
+  const context = reference.context;
+  let message;
+  try {
+    const version = referenceVersion(context);
+    message = version ? materializeBodyVersion(version, resolver) : resolver(reference.messageId, reference.revision);
+  } catch {
+    return void 0;
+  }
+  if (!message || reference.revision !== void 0 && message.revision !== reference.revision) return void 0;
+  let value = reference.partId ? message.parts.find((p) => p.id === reference.partId) : message;
+  if (reference.memberId) {
+    const part = value;
+    value = part?.type === "relation" ? Object.values(part.roles).flat().find((b) => b.id === reference.memberId) : void 0;
+  }
+  for (const key2 of reference.path ?? []) {
+    if (["__proto__", "constructor", "prototype"].includes(String(key2))) return void 0;
+    if (value === null || typeof value !== "object" || !Object.hasOwn(value, key2)) return void 0;
+    value = value[key2];
+  }
+  if (reference.range) {
+    if (typeof value === "object" && value !== null && "type" in value) {
+      const part = value;
+      value = part.type === "text" ? part.text : part.type === "code" ? part.source : part.type === "web" ? part.excerpt : void 0;
+    }
+    const { start, end } = reference.range;
+    if (typeof value !== "string" || !Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end > value.length) return void 0;
+    value = value.slice(start, end);
+  }
+  return value;
+}
+function resolveStance(target, side, resolver) {
+  let current = target;
+  const currentSide = side;
+  const seen = /* @__PURE__ */ new Set();
+  const chain = [];
+  for (let depth = 0; depth < 128; depth++) {
+    const key2 = referenceKey(current);
+    if (seen.has(key2)) throw new Error("\u7ACB\u573A\u5F15\u7528\u4E0D\u80FD\u5F62\u6210\u5FAA\u73AF");
+    seen.add(key2);
+    chain.push(current);
+    const message = resolver(current.messageId, current.revision);
+    if (!message || current.revision !== void 0 && message.revision !== current.revision || referenceVersion(current.context) || current.memberId || current.range || current.path?.length && !(current.partId && current.path.length === 1 && current.path[0] === "relation")) return { target: current, side: currentSide, chain };
+    const stances = relations(message).filter((part2) => ["agree", "disagree"].includes(part2.relation) && !(part2.roles.target?.length === 1 && part2.roles.target[0]?.reference.messageId === message.id));
+    const part = current.partId ? message.parts.find((p) => p.id === current.partId) : stances.length === 1 ? stances[0] : void 0;
+    if (part?.type !== "relation" || !["agree", "disagree"].includes(part.relation) || part.roles.target?.length !== 1) {
+      return { target: current, side: currentSide, chain };
+    }
+    current = part.roles.target[0].reference;
+  }
+  throw new Error("\u7ACB\u573A\u5F15\u7528\u94FE\u8FC7\u6DF1");
+}
+
+// packages/core/src/membership.ts
 function resolveMemberships(actions, rejected, retiredParents = /* @__PURE__ */ new Set()) {
   const byId = new Map(actions.map((action) => [action.id, action]));
   const latest = /* @__PURE__ */ new Map();
@@ -86,7 +217,7 @@ function resolveMemberships(actions, rejected, retiredParents = /* @__PURE__ */ 
   }
 }
 
-// ../../packages/core/src/annotations.ts
+// packages/core/src/annotations.ts
 var ANNOTATION_OPPOSITES = {
   recommend: "archive",
   archive: "recommend",
@@ -95,16 +226,57 @@ var ANNOTATION_OPPOSITES = {
 };
 var ANNOTATION_TYPES = /* @__PURE__ */ new Set(["tag", "follow", "block", ...Object.keys(ANNOTATION_OPPOSITES)]);
 
-// ../../frontend/src/utils/zhihuCorrections.ts
+// frontend/src/utils/zhihuCorrections.ts
 var record = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : null;
+var correctableKinds = /* @__PURE__ */ new Set(["item", "comment", "question", "local-text", "local-organization"]);
+function createIndex(data) {
+  const itemsByThread = /* @__PURE__ */ new Map();
+  const firstItemById = /* @__PURE__ */ new Map();
+  for (const item of data.zhihu.archive.items) {
+    const thread = `${item.type}:${item.id}`;
+    if (!itemsByThread.has(thread)) itemsByThread.set(thread, item);
+    if (!firstItemById.has(item.id)) firstItemById.set(item.id, item);
+  }
+  const commentsByThread = /* @__PURE__ */ new Map();
+  for (const comment of data.zhihu.archive.comments) {
+    let comments = commentsByThread.get(comment.threadId);
+    if (!comments) {
+      comments = /* @__PURE__ */ new Map();
+      commentsByThread.set(comment.threadId, comments);
+    }
+    const id2 = comment.sourceId || comment.id;
+    if (!comments.has(id2)) comments.set(id2, comment);
+  }
+  return {
+    messages: new Map(data.messages.map((message) => [message.id, message])),
+    itemsByThread,
+    firstItemById,
+    commentsByThread,
+    definitions: new Map(data.zhihu.localOperations.messages.map((message) => [message.id, message])),
+    inactive: new Set(data.zhihu.inactiveRelationIds)
+  };
+}
+var indexes = /* @__PURE__ */ new WeakMap();
+function correctionIndex(data) {
+  const arrays = [data.messages, data.zhihu.archive.items, data.zhihu.archive.comments, data.zhihu.localOperations.messages, data.zhihu.inactiveRelationIds];
+  const cached = indexes.get(data);
+  if (cached && arrays.every((array, index2) => array === cached.arrays[index2] && array.length === cached.lengths[index2])) return cached.index;
+  const index = createIndex(data);
+  indexes.set(data, { arrays, lengths: arrays.map((array) => array.length), index });
+  return index;
+}
 function correctionFingerprint(target, field, content, completeness) {
   let hash2 = 14695981039346656037n;
   for (const character of JSON.stringify([target, field, content, completeness])) hash2 = BigInt.asUintN(64, (hash2 ^ BigInt(character.codePointAt(0))) * 1099511628211n);
   return `fnv1a64:${hash2.toString(16).padStart(16, "0")}`;
 }
 function getZhihuCorrectableFields(data, messageId) {
-  const message = data.messages.find((candidate) => candidate.id === messageId), meta = data.zhihu.byMessageId[messageId];
-  if (!message || !meta || data.zhihu.inactiveRelationIds.includes(messageId)) return [];
+  if (!correctableKinds.has(data.zhihu.byMessageId[messageId]?.kind)) return [];
+  return correctableFields(data, messageId, correctionIndex(data));
+}
+function correctableFields(data, messageId, index) {
+  const message = index.messages.get(messageId), meta = data.zhihu.byMessageId[messageId];
+  if (!message || !meta || index.inactive.has(messageId)) return [];
   const field = (name, label, value, originalStatus, issue) => ({
     field: name,
     label,
@@ -119,11 +291,12 @@ function getZhihuCorrectableFields(data, messageId) {
     field("body", "\u95EE\u9898\u63CF\u8FF0", message.content || "", meta.descriptionCompleteness || "unknown", !meta.descriptionKnown ? "\u539F\u7AD9\u95EE\u9898\u63CF\u8FF0\u672A\u53D6\u5F97" : meta.descriptionCompleteness !== "complete" ? "\u539F\u7AD9\u95EE\u9898\u63CF\u8FF0\u5B8C\u6574\u6027\u672A\u786E\u8BA4" : void 0)
   ];
   if (meta.kind === "item" || meta.kind === "comment") {
-    const source = meta.kind === "item" ? data.zhihu.archive.items.find((item) => item.id === meta.sourceId && `${item.type}:${item.id}` === meta.threadId) || data.zhihu.archive.items.find((item) => item.id === meta.sourceId) : data.zhihu.archive.comments.find((comment) => comment.threadId === meta.threadId && (comment.sourceId || comment.id) === meta.sourceId);
+    const threadItem = index.itemsByThread.get(meta.threadId);
+    const source = meta.kind === "item" ? threadItem?.id === meta.sourceId ? threadItem : index.firstItemById.get(meta.sourceId) : index.commentsByThread.get(meta.threadId)?.get(meta.sourceId);
     const completeness = record(source?.completeness);
     const issues = Array.isArray(source?.issues) ? source.issues.flatMap((value) => {
-      const entry = record(value), text = typeof value === "string" ? value : typeof entry?.message === "string" ? entry.message : "";
-      return /正文|缺字|内容.*(?:缺|未|截断)|(?:body|content|text).*(?:partial|missing|truncat)|(?:partial|missing|truncat).*(?:body|content|text)/i.test(`${entry?.code || ""} ${text}`) ? [text || "\u539F\u7AD9\u8BB0\u5F55\u6307\u51FA\u6B63\u6587\u53EF\u80FD\u4E0D\u5B8C\u6574"] : [];
+      const entry = record(value), text2 = typeof value === "string" ? value : typeof entry?.message === "string" ? entry.message : "";
+      return /正文|缺字|内容.*(?:缺|未|截断)|(?:body|content|text).*(?:partial|missing|truncat)|(?:partial|missing|truncat).*(?:body|content|text)/i.test(`${entry?.code || ""} ${text2}`) ? [text2 || "\u539F\u7AD9\u8BB0\u5F55\u6307\u51FA\u6B63\u6587\u53EF\u80FD\u4E0D\u5B8C\u6574"] : [];
     }).filter(Boolean) : [];
     const originalStatus = issues.length || completeness?.body === "partial" ? "partial" : completeness?.body === "complete" ? "complete" : "unknown";
     const issue = issues.join("\uFF1B") || (originalStatus === "partial" ? "\u539F\u7AD9\u6B63\u6587\u672A\u5B8C\u6574\u53D6\u5F97" : originalStatus === "unknown" ? "\u672A\u8BB0\u5F55\u53EF\u786E\u8BA4\u7684\u539F\u7AD9\u6B63\u6587\u5B8C\u6574\u6027" : void 0);
@@ -131,7 +304,7 @@ function getZhihuCorrectableFields(data, messageId) {
   }
   if (meta.kind === "local-text") return [field("body", "\u672C\u5730\u6587\u672C", message.content || "", "complete")];
   if (meta.kind === "local-organization") {
-    const definition = data.zhihu.localOperations.messages.find((candidate) => candidate.id === messageId);
+    const definition = index.definitions.get(messageId);
     if (message.relationType === "CLASSIFY") return [field("title", "\u5206\u7C7B\u540D\u79F0", definition?.title || definition?.content || "", "complete")];
     if (message.relationType === "SUMMARY") return [field("body", "\u603B\u7ED3\u6B63\u6587", definition?.content || "", "complete")];
   }
@@ -149,7 +322,14 @@ function correctionBase(data, messageId, name) {
   };
 }
 
-// ../../frontend/src/utils/zhihuLocalModel.ts
+// frontend/src/utils/layout.ts
+var CARD_W = 320;
+
+// frontend/src/utils/cardWidth.ts
+var MAX_CARD_WIDTH = 2400;
+var isCardWidth = (value) => typeof value === "number" && Number.isInteger(value) && value >= CARD_W && value <= MAX_CARD_WIDTH;
+
+// frontend/src/utils/zhihuLocalModel.ts
 var ORGANIZATIONS2 = /* @__PURE__ */ new Set(["CLASSIFY", "SUMMARY", "MERGE", "ARRANGE"]);
 var AUTHOR = { id: "zhihu:local-editor", name: "\u672C\u5730\u6574\u7406\u8005" };
 function fail(message) {
@@ -162,6 +342,48 @@ function hash(value) {
 }
 var stanceId = (operation, target) => `zhihu:local:${encodeURIComponent(operation.id)}:${hash(target)}`;
 var equal = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+var object = (value) => !!value && typeof value === "object" && !Array.isArray(value);
+var validId = (value) => typeof value === "string" && value.length > 0 && value.length <= 2048 && !/[\u0000-\u001f]/.test(value);
+var validRevision = (value) => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+function validateZhihuLocalReferences(value, ids, label) {
+  if (!Array.isArray(value) || value.length !== ids.length) fail(`${label}\u5730\u5740\u4E0E\u6D88\u606F\u7F16\u53F7\u5FC5\u987B\u9010\u9879\u5BF9\u5E94`);
+  const seen = /* @__PURE__ */ new Set();
+  return value.map((entry, index) => {
+    if (!object(entry) || entry.messageId !== ids[index] || !validId(entry.messageId) || Object.keys(entry).some((key3) => !["messageId", "revision", "partId", "memberId", "path", "range", "context"].includes(key3))) fail(`${label}\u6D88\u606F\u5730\u5740\u65E0\u6548`);
+    for (const field of ["partId", "memberId"]) if (entry[field] !== void 0 && !validId(entry[field])) fail(`${label}\u90E8\u4EF6\u7F16\u53F7\u65E0\u6548`);
+    if (entry.revision !== void 0 && !validRevision(entry.revision)) fail(`${label}\u7248\u672C\u65E0\u6548`);
+    if (entry.memberId !== void 0 && entry.partId === void 0) fail(`${label}\u6210\u5458\u7F3A\u5C11\u6240\u5C5E\u90E8\u4EF6`);
+    if (entry.path !== void 0 && (!Array.isArray(entry.path) || entry.path.length > 64 || entry.path.some((key3) => typeof key3 !== "string" && !(typeof key3 === "number" && Number.isSafeInteger(key3) && key3 >= 0) || ["__proto__", "prototype", "constructor"].includes(String(key3))))) fail(`${label}\u5B57\u6BB5\u8DEF\u5F84\u65E0\u6548`);
+    if (entry.range !== void 0 && (!object(entry.range) || Object.keys(entry.range).some((key3) => !["start", "end"].includes(key3)) || !Number.isSafeInteger(entry.range.start) || !Number.isSafeInteger(entry.range.end) || entry.range.start < 0 || entry.range.end <= entry.range.start)) fail(`${label}\u6587\u5B57\u8303\u56F4\u65E0\u6548`);
+    if (entry.context !== void 0) {
+      const context = entry.context;
+      if (!object(context) || !["BODY", "MEANING", "MESSAGE", "CORRECTION", "ROUND", "UNKNOWN"].includes(context.kind) || Object.keys(context).some((key3) => !["kind", "version", "follow"].includes(key3)) || context.follow !== void 0 && (!["BODY", "MEANING"].includes(context.kind) || context.follow !== true)) fail(`${label}\u6B63\u6587\u8BED\u5883\u65E0\u6548`);
+      const version = context.version;
+      if (["BODY", "MEANING"].includes(context.kind) && version === void 0) fail(`${label}\u6B63\u6587\u8BED\u5883\u7F3A\u5C11\u7248\u672C`);
+      if (version !== void 0) {
+        if (!["BODY", "MEANING", "MESSAGE"].includes(context.kind) || !object(version) || version.format !== 2 || version.messageId !== entry.messageId || !validRevision(version.revision) || !Array.isArray(version.corrections) || version.corrections.length > 1e4 || Object.keys(version).some((key3) => !["format", "messageId", "revision", "corrections"].includes(key3))) fail(`${label}\u6B63\u6587\u7248\u672C\u65E0\u6548`);
+        const corrections = /* @__PURE__ */ new Set();
+        for (const correction of version.corrections) {
+          if (!object(correction) || !validId(correction.messageId) || !validRevision(correction.revision) || !["TEXT", "MEANING"].includes(correction.kind) || corrections.has(correction.messageId) || Object.keys(correction).some((key3) => !["messageId", "revision", "kind"].includes(key3))) fail(`${label}\u6B63\u6587\u66F4\u6B63\u7248\u672C\u65E0\u6548`);
+          corrections.add(correction.messageId);
+        }
+      }
+    }
+    const reference = {
+      messageId: entry.messageId,
+      ...entry.revision !== void 0 ? { revision: entry.revision } : {},
+      ...entry.partId !== void 0 ? { partId: entry.partId } : {},
+      ...entry.memberId !== void 0 ? { memberId: entry.memberId } : {},
+      ...entry.path !== void 0 ? { path: [...entry.path] } : {},
+      ...entry.range !== void 0 ? { range: { ...entry.range } } : {},
+      ...entry.context !== void 0 ? { context: structuredClone(entry.context) } : {}
+    };
+    const key2 = referenceKey(reference);
+    if (seen.has(key2)) fail(`${label}\u5305\u542B\u91CD\u590D\u5730\u5740`);
+    seen.add(key2);
+    return reference;
+  });
+}
 function projectZhihuLocalAdditions(data, baseReplies) {
   const { localOperations: log, byMessageId: metadata } = data.zhihu;
   const byId = new Map(data.messages.map((message) => [message.id, message]));
@@ -170,6 +392,17 @@ function projectZhihuLocalAdditions(data, baseReplies) {
   const additions = new Map(log.messages.map((message) => [message.id, message]));
   const usedMessages = /* @__PURE__ */ new Set();
   const actions = [];
+  const navigationParents = /* @__PURE__ */ new Map();
+  for (const relation of data.relations) if (relation.payload?.sourceNavigation) {
+    for (const target of relation.targetRefs) {
+      const member = target.messageId || target.relationId;
+      if (member && byId.has(member)) {
+        const parents = navigationParents.get(member) || /* @__PURE__ */ new Set();
+        parents.add(relation.id);
+        navigationParents.set(member, parents);
+      }
+    }
+  }
   const actionTimes = /* @__PURE__ */ new Map();
   const actionSequences = /* @__PURE__ */ new Map();
   let displaySequence = data.messages.length;
@@ -177,8 +410,28 @@ function projectZhihuLocalAdditions(data, baseReplies) {
   const correctionRecords = [];
   const inactive = () => new Set([...latestStances].flatMap(([id2, stance]) => stance.type === "DISAGREE" ? [id2] : []));
   const resolved = () => resolveMemberships(actions, inactive());
+  const navigationParent = (member) => {
+    const parents = [...navigationParents.get(member) || []].filter((parent) => !inactive().has(parent));
+    return parents.length === 1 ? parents[0] : null;
+  };
   const typeOf = (id2) => byId.get(id2)?.relationType || (baseReplies.has(id2) ? "REPLY" : null);
   const isOrganization = (id2) => ORGANIZATIONS2.has(typeOf(id2) || "");
+  const resolver = (id2, revision) => {
+    const message = byId.get(id2);
+    return message?.parts && (revision === void 0 || revision === (message.revision ?? 1)) ? { ...message, revision: message.revision ?? 1 } : void 0;
+  };
+  function checkReference(reference) {
+    if (!byId.has(reference.messageId) && baseReplies.has(reference.messageId) && !reference.partId && !reference.range && !reference.memberId && !reference.path?.length && !reference.context) return;
+    const value = resolveReference(reference, resolver);
+    if (value === void 0 || reference.range && (typeof value !== "string" || !value.length)) fail("\u672C\u5730\u8868\u6001\u5730\u5740\u7684\u7248\u672C\u3001\u90E8\u4EF6\u6216\u6587\u5B57\u8303\u56F4\u4E0D\u5B58\u5728");
+  }
+  function structuralTarget(reference) {
+    const message = byId.get(reference.messageId);
+    if (!message || !typeOf(message.id) || reference.memberId || reference.range || reference.path?.length || reference.context && !["MESSAGE", "UNKNOWN", "CORRECTION"].includes(reference.context.kind)) return null;
+    if (!reference.partId) return message.id;
+    const part = message.parts?.find((part2) => part2.id === reference.partId);
+    return part?.type === "relation" && (ORGANIZATIONS2.has(part.relation.toUpperCase()) || ["correct", "amend"].includes(part.relation)) ? message.id : null;
+  }
   function meta(id2, kind, at2, extra = {}) {
     return {
       kind,
@@ -212,15 +465,24 @@ function projectZhihuLocalAdditions(data, baseReplies) {
   }
   function addRelation(input) {
     const organization = ORGANIZATIONS2.has(input.type), id2 = input.id;
+    const widthCorrection = input.correctionWidth !== void 0;
     const correctionReference = input.correction ? {
       messageId: input.correction.targetMessageId,
       revision: 1,
       partId: input.correction.field === "title" ? "source-fields" : "body",
       ...input.correction.field === "title" ? { path: ["value", "title"] } : {}
     } : void 0;
-    const targetRefs = input.targets.map((messageId) => correctionReference ? { kind: "message", messageId, reference: correctionReference } : isOrganization(messageId) ? { kind: "relation", relationId: messageId } : { kind: "message", messageId });
-    const references = input.targets.map((messageId, index) => ({ id: `member-${index}`, reference: correctionReference || { messageId } }));
-    const roles = input.membership ? { member: references, ...input.sourceMessageId ? { parent: [{ id: "parent", reference: { messageId: input.sourceMessageId } }] } : {} } : organization ? { members: references } : { target: references, ...input.sourceMessageId ? { source: [{ id: "source", reference: { messageId: input.sourceMessageId } }] } : {} };
+    const targetRefs = input.targets.map((messageId, index) => input.targetReferences ? (() => {
+      const reference = input.targetReferences[index];
+      if (reference.range) {
+        const text2 = resolveReference(reference, resolver);
+        return { kind: "text-fragment", messageId, reference, text: text2, hash: hash(text2) };
+      }
+      return typeOf(messageId) ? { kind: "relation", relationId: messageId, reference } : { kind: "message", messageId, reference };
+    })() : correctionReference ? { kind: "message", messageId, reference: correctionReference } : !widthCorrection && isOrganization(messageId) ? { kind: "relation", relationId: messageId } : { kind: "message", messageId });
+    const references = input.targets.map((messageId, index) => ({ id: `member-${index}`, reference: input.targetReferences?.[index] || correctionReference || { messageId } }));
+    const sourceReferences = input.sourceReferences || (input.sourceMessageId ? [{ messageId: input.sourceMessageId }] : []);
+    const roles = input.membership ? { member: references, ...input.sourceMessageId ? { parent: [{ id: "parent", reference: { messageId: input.sourceMessageId } }] } : {} } : organization ? { members: references } : { target: references, ...sourceReferences.length ? { source: sourceReferences.map((reference, index) => ({ id: `source-${index}`, reference })) } : {} };
     const parts = [
       ...input.content !== void 0 ? [{ id: input.correction ? "corrected-body" : "body", type: "text", text: input.content }] : [],
       { id: "relation", type: "relation", relation: input.membership ? "member-of" : input.type.toLowerCase(), roles }
@@ -233,10 +495,11 @@ function projectZhihuLocalAdditions(data, baseReplies) {
       localCorrectionApplicable: input.applicable !== false,
       baseFingerprint: input.correction.baseFingerprint
     } });
+    if (input.correctionWidth !== void 0) parts.push({ id: "data", type: "data", value: { correctionKind: "WIDTH", correctionWidth: input.correctionWidth } });
     if (input.layout) parts.push({ id: "display", type: "display", relationPartId: "relation", layout: input.layout === "single-row" ? "row" : input.layout === "multi-column" ? "columns" : "flow", order: references.map((reference) => reference.id) });
     const payload = {
       source: "zhihu-local-view",
-      label: input.type === "DISAGREE" ? "\u672C\u5730\u53CD\u5BF9" : input.correction ? "\u672C\u5730\u66F4\u6B63" : "\u672C\u5730\u6574\u7406",
+      label: input.type === "AGREE" ? "\u672C\u5730\u8D5E\u540C" : input.type === "DISAGREE" ? "\u672C\u5730\u53CD\u5BF9" : widthCorrection ? "\u672C\u5730\u5BBD\u5EA6\u8C03\u6574" : input.correction ? "\u672C\u5730\u66F4\u6B63" : "\u672C\u5730\u6574\u7406",
       ...organization ? { independentMemberships: true } : {},
       ...input.title !== void 0 ? { title: input.title } : {},
       ...input.type === "CLASSIFY" ? { separateTitle: true } : {},
@@ -250,6 +513,7 @@ function projectZhihuLocalAdditions(data, baseReplies) {
         localCorrectionApplicable: input.applicable !== false,
         baseFingerprint: input.correction.baseFingerprint
       } : {},
+      ...widthCorrection ? { correctionKind: "WIDTH", correctionWidth: input.correctionWidth } : {},
       ...input.layout ? { targetLayout: input.layout } : {},
       ...input.membership ? { membershipHistory: input.membership } : {}
     };
@@ -261,6 +525,7 @@ function projectZhihuLocalAdditions(data, baseReplies) {
       parts,
       relationType: input.type,
       sourceMessageId: input.sourceMessageId,
+      ...input.sourceReferences ? { sourceRefs: sourceReferences } : {},
       targetRefs,
       payload,
       createdAt: input.createdAt,
@@ -275,7 +540,8 @@ function projectZhihuLocalAdditions(data, baseReplies) {
     relationById.set(id2, relation);
     available.add(id2);
     metadata[id2] = meta(id2, input.kind, input.createdAt, { ...input.sourceMessageId ? { sourceMessageId: input.sourceMessageId } : {}, targetMessageIds: [...input.targets], active: true });
-    if (input.correction) Object.assign(metadata[id2], { sourceLabels: ["\u672C\u5730\u66F4\u6B63"], correctionField: input.correction.field, correctionApplicable: input.applicable !== false });
+    if (input.correction) Object.assign(metadata[id2], { sourceLabels: ["\u672C\u5730\u66F4\u6B63"], correctionKind: "TEXT", correctionField: input.correction.field, correctionApplicable: input.applicable !== false });
+    if (widthCorrection) Object.assign(metadata[id2], { sourceLabels: ["\u672C\u5730\u5BBD\u5EA6\u8C03\u6574"], correctionKind: "WIDTH", correctionWidth: input.correctionWidth, correctionApplicable: true });
   }
   function placement(memberId, parentId, eventId, time) {
     const before = resolved().effective.get(memberId);
@@ -293,16 +559,28 @@ function projectZhihuLocalAdditions(data, baseReplies) {
     actionSequences.set(action.id, ++displaySequence);
   }
   function checkCycle(changes) {
-    const parents = new Map([...resolved().effective].map(([member, action]) => [member, action.parentId || null]));
-    for (const [member, parent] of changes) parents.set(member, parent);
+    const parents = new Map([...navigationParents].map(([member, values]) => [member, new Set(values)]));
+    for (const [member, action] of resolved().effective) {
+      const values = new Set(navigationParents.get(member));
+      if (action.parentId) values.add(action.parentId);
+      parents.set(member, values);
+    }
+    for (const [member, parent] of changes) {
+      const values = new Set(navigationParents.get(member));
+      if (parent) values.add(parent);
+      parents.set(member, values);
+    }
     for (const [member] of changes) {
-      const seen = /* @__PURE__ */ new Set();
-      let cursor = member;
-      while (cursor) {
-        if (seen.has(cursor)) fail("\u7EC4\u7EC7\u4E0D\u80FD\u5305\u542B\u81EA\u8EAB\u6216\u5F62\u6210\u5FAA\u73AF\u5D4C\u5957");
-        seen.add(cursor);
-        cursor = parents.get(cursor);
-      }
+      const active = /* @__PURE__ */ new Set(), finished = /* @__PURE__ */ new Set();
+      const visit = (id2) => {
+        if (active.has(id2)) fail("\u7EC4\u7EC7\u4E0D\u80FD\u5305\u542B\u81EA\u8EAB\u6216\u5F62\u6210\u5FAA\u73AF\u5D4C\u5957");
+        if (finished.has(id2)) return;
+        active.add(id2);
+        for (const parent of parents.get(id2) || []) visit(parent);
+        active.delete(id2);
+        finished.add(id2);
+      };
+      visit(member);
     }
   }
   function ensureAvailable(ids) {
@@ -312,7 +590,7 @@ function projectZhihuLocalAdditions(data, baseReplies) {
     if (parent && (!isOrganization(parent) || inactive().has(parent))) fail("\u6240\u5728\u5206\u7C7B\u4E0D\u662F\u5F53\u524D\u6709\u6548\u7EC4\u7EC7");
   }
   const hasOrganizationMoves = log.operations.some((operation) => operation.mode && ORGANIZATIONS2.has(operation.type));
-  for (const relation of [...data.relations]) if (hasOrganizationMoves && ["question", "type-category", "source-category", "source-folder"].includes(metadata[relation.id]?.kind)) {
+  for (const relation of [...data.relations]) if (hasOrganizationMoves && !relation.payload?.sourceNavigation && ["question", "type-category", "source-category", "source-folder"].includes(metadata[relation.id]?.kind)) {
     relation.payload = { ...relation.payload, independentMemberships: true };
     const message = byId.get(relation.id);
     message.relationPayload = relation.payload;
@@ -339,17 +617,32 @@ function projectZhihuLocalAdditions(data, baseReplies) {
         latestStances.set(target, { type: operation.type, messageId: stanceId(operation, target) });
       continue;
     }
-    if (operation.type === "AGREE" || operation.overrideRevisionIds !== void 0) fail("\u65B0\u589E\u672C\u5730\u8BB0\u5F55\u4E0D\u80FD\u8D5E\u540C\u6216\u6539\u5199\u65E7\u7236\u697C\u4FEE\u8BA2");
+    if (operation.overrideRevisionIds !== void 0) fail("\u65B0\u589E\u672C\u5730\u8BB0\u5F55\u4E0D\u80FD\u6539\u5199\u65E7\u7236\u697C\u4FEE\u8BA2");
     const members = operation.memberMessageIds || [], createdIds = operation.createdMessageIds || [], parent = operation.currentClassificationId || null;
     ensureAvailable(operation.sourceMessageIds);
     ensureParent(parent);
     if (operation.mode === "stance") {
-      if (operation.type !== "DISAGREE" || createdIds.length) fail("\u672C\u5730\u53CD\u5BF9\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548");
+      if (!["AGREE", "DISAGREE"].includes(operation.type) || createdIds.length) fail("\u672C\u5730\u8D5E\u540C\u6216\u53CD\u5BF9\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548");
       ensureAvailable(operation.targetRelationIds);
-      const previousParents = new Map([...resolved().effective].map(([member, action]) => [member, action.parentId || null]));
-      for (const target of operation.targetRelationIds) {
-        if (typeOf(target) !== "REPLY" && !["local-organization", "local-correction"].includes(metadata[target]?.kind)) fail("\u53CD\u5BF9\u53EA\u80FD\u6307\u5411\u56DE\u590D\u5173\u7CFB\u3001\u672C\u5730\u7EC4\u7EC7\u6216\u66F4\u6B63\uFF0C\u4E0D\u80FD\u9690\u85CF\u539F\u6587");
-        latestStances.set(target, { type: "DISAGREE", messageId: stanceId(operation, target) });
+      const nativeReferences = operation.targetReferences !== void 0;
+      if (nativeReferences && !equal(members, operation.targetRelationIds)) fail("\u672C\u5730\u8868\u6001\u5730\u5740\u4E0E\u76EE\u6807\u8BB0\u5F55\u4E0D\u4E00\u81F4");
+      const targetReferences = operation.targetReferences || operation.targetRelationIds.map((messageId) => ({ messageId }));
+      const sourceReferences = operation.sourceReferences || operation.sourceMessageIds.map((messageId) => ({ messageId }));
+      for (const reference of [...sourceReferences, ...targetReferences]) checkReference(reference);
+      const sourceIds = [...new Set(sourceReferences.map((reference) => reference.messageId))];
+      const sourceGroups = sourceIds.length ? sourceIds.map((id2) => sourceReferences.filter((reference) => reference.messageId === id2)) : [[]];
+      const records = [];
+      const previousParents = new Map([...navigationParents.keys()].map((member) => [member, navigationParent(member)]));
+      for (const [member, action] of resolved().effective) previousParents.set(member, action.parentId || null);
+      for (const target of targetReferences) {
+        if (!nativeReferences && (operation.type !== "DISAGREE" || typeOf(target.messageId) !== "REPLY" && !["local-organization", "local-correction"].includes(metadata[target.messageId]?.kind))) fail("\u65E7\u53CD\u5BF9\u53EA\u80FD\u6307\u5411\u56DE\u590D\u5173\u7CFB\u3001\u672C\u5730\u7EC4\u7EC7\u6216\u66F4\u6B63\uFF0C\u4E0D\u80FD\u9690\u85CF\u539F\u6587");
+        const resolvedTarget = resolveStance(target, operation.type === "AGREE" ? "pro" : "con", resolver).target;
+        const structure = structuralTarget(resolvedTarget);
+        for (const sources of sourceGroups) {
+          const id2 = nativeReferences ? stanceId(operation, JSON.stringify([referenceKey(target), sources[0]?.messageId || null])) : stanceId(operation, target.messageId);
+          if (structure) latestStances.set(structure, { type: operation.type, messageId: id2 });
+          records.push({ id: id2, target, sources });
+        }
       }
       let destination = parent;
       const excluded = inactive(), walked = /* @__PURE__ */ new Set();
@@ -357,15 +650,15 @@ function projectZhihuLocalAdditions(data, baseReplies) {
         walked.add(destination);
         destination = previousParents.get(destination) || null;
       }
-      for (const target of operation.targetRelationIds) {
-        if (!byId.has(target)) continue;
-        const id2 = stanceId(operation, target);
+      for (const { id: id2, target, sources } of records) {
+        if (!byId.has(target.messageId) || sources.some((reference) => !byId.has(reference.messageId))) continue;
         addRelation({
           id: id2,
-          type: "DISAGREE",
-          sourceMessageId: null,
-          targets: [target],
+          type: operation.type,
+          sourceMessageId: sources[0]?.messageId || null,
+          targets: [target.messageId],
           createdAt: operation.createdAt,
+          ...nativeReferences ? { targetReferences: [target], sourceReferences: sources } : {},
           content: operation.note || void 0,
           kind: "local-operation"
         });
@@ -390,8 +683,23 @@ function projectZhihuLocalAdditions(data, baseReplies) {
     ensureAvailable(members);
     if (operation.type === "CORRECT") {
       const message = created[0], correction = message?.correction;
-      if (created.length !== 1 || operation.sourceMessageIds.length || members.length !== 1 || !equal(operation.targetRelationIds, createdIds) || message.kind !== "relation" || message.relationType !== "CORRECT" || message.sourceMessageId !== null || !correction || correction.targetMessageId !== members[0] || !equal(message.targetMessageIds, members) || message.title !== void 0 || message.targetLayout !== void 0 || message.authorId !== AUTHOR.id || message.author !== AUTHOR.name || !message.content.trim()) fail("\u672C\u5730\u66F4\u6B63\u5B9A\u4E49\u4E0E\u76EE\u6807\u6216\u4F5C\u8005\u4E0D\u4E00\u81F4");
+      if (created.length !== 1 || operation.sourceMessageIds.length || members.length !== 1 || !equal(operation.targetRelationIds, createdIds) || message.kind !== "relation" || message.relationType !== "CORRECT" || message.sourceMessageId !== null || !equal(message.targetMessageIds, members) || message.title !== void 0 || message.targetLayout !== void 0 || message.authorId !== AUTHOR.id || message.author !== AUTHOR.name) fail("\u672C\u5730\u66F4\u6B63\u5B9A\u4E49\u4E0E\u76EE\u6807\u6216\u4F5C\u8005\u4E0D\u4E00\u81F4");
       if (inactive().has(members[0])) fail("\u4E0D\u80FD\u66F4\u6B63\u5DF2\u5931\u6548\u7684\u7EC4\u7EC7\u6216\u5173\u7CFB");
+      if (message.correctionKind === "WIDTH") {
+        if (!isCardWidth(message.correctionWidth) || correction || message.content !== "" || !byId.has(members[0])) fail("\u5BBD\u5EA6\u8C03\u6574\u9700\u8981\u4E00\u4E2A\u5F53\u524D\u5B8C\u6574\u6D88\u606F\uFF0C\u4E0D\u80FD\u4FEE\u6539\u6B63\u6587");
+        addRelation({
+          id: message.id,
+          type: "CORRECT",
+          sourceMessageId: null,
+          targets: members,
+          createdAt: message.createdAt,
+          kind: "local-correction",
+          correctionWidth: message.correctionWidth
+        });
+        placement(message.id, parent, operation.id, operation.createdAt);
+        continue;
+      }
+      if (!correction || correction.targetMessageId !== members[0] || !message.content.trim()) fail("\u672C\u5730\u66F4\u6B63\u5B9A\u4E49\u4E0E\u76EE\u6807\u6216\u6B63\u6587\u4E0D\u4E00\u81F4");
       const current = correctionBase(data, members[0], correction.field);
       const applicable = current.baseFingerprint === correction.baseFingerprint && current.baseContent === correction.baseContent && current.baseStatus === correction.baseStatus;
       if (!applicable) data.zhihu.warnings.push(`\u66F4\u6B63 ${message.id} \u7684\u539F\u59CB${correction.field === "title" ? "\u6807\u9898" : "\u6B63\u6587"}\u5DF2\u53D8\u5316\uFF1B\u4FDD\u7559\u672C\u5730\u8BB0\u5F55\uFF0C\u672A\u5957\u7528\u5230\u65B0\u7684\u539F\u7AD9\u5185\u5BB9\u3002`);
@@ -451,9 +759,9 @@ function projectZhihuLocalAdditions(data, baseReplies) {
     if (["CLASSIFY", "SUMMARY"].includes(operation.type) && !organization.title?.trim()) fail("\u5206\u7C7B\u540D\u79F0\u6216\u603B\u7ED3\u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A");
     if (operation.type === "ARRANGE" && !["single-column", "single-row"].includes(organization.targetLayout || "")) fail("\u6392\u5217\u65B9\u5411\u65E0\u6548");
     checkCycle([[organization.id, parent], ...expectedMembers.map((member) => [member, organization.id])]);
-    for (const text of texts) {
-      addText(text);
-      placement(text.id, parent, operation.id, operation.createdAt);
+    for (const text2 of texts) {
+      addText(text2);
+      placement(text2.id, parent, operation.id, operation.createdAt);
     }
     addRelation({
       id: organization.id,
@@ -470,11 +778,12 @@ function projectZhihuLocalAdditions(data, baseReplies) {
     for (const member of expectedMembers) placement(member, organization.id, operation.id, operation.createdAt);
   }
   if (usedMessages.size !== additions.size) fail("\u672C\u5730\u6D88\u606F\u5305\u542B\u65E0\u5BF9\u5E94\u521B\u5EFA\u64CD\u4F5C\u7684\u8BB0\u5F55");
-  for (const message of data.messages) if (message.relationType === "AGREE" || message.relationType === "DISAGREE") {
+  const hasNativeStances = log.operations.some((operation) => operation.targetReferences !== void 0);
+  for (const message of data.messages) if (!hasNativeStances && (message.relationType === "AGREE" || message.relationType === "DISAGREE")) {
     const reference = message.targetRefs?.[0];
-    const target = reference?.messageId || reference?.relationId, latest = target ? latestStances.get(target) : void 0;
-    if (latest) {
-      message.supersededBy = latest.messageId === message.id ? null : latest.messageId;
+    const target = reference?.messageId || reference?.relationId, latestId = target ? latestStances.get(target)?.messageId : void 0;
+    if (latestId) {
+      message.supersededBy = latestId === message.id ? null : latestId;
       const relation = relationById.get(message.id);
       if (relation) relation.supersededBy = message.supersededBy;
     }
@@ -495,7 +804,7 @@ function projectZhihuLocalAdditions(data, baseReplies) {
     }
   }
   const final = resolved();
-  data.zhihu.membershipParents = Object.fromEntries([...final.trackedMembers].map((member) => [member, final.effective.get(member)?.parentId || null]));
+  data.zhihu.membershipParents = Object.fromEntries([.../* @__PURE__ */ new Set([...final.trackedMembers, ...navigationParents.keys()])].map((member) => [member, final.effective.has(member) ? final.effective.get(member).parentId || null : navigationParent(member)]));
   for (const action of actions) {
     if (byId.get(action.memberId)?.supersededBy) continue;
     addRelation({
@@ -517,8 +826,8 @@ function projectZhihuLocalAdditions(data, baseReplies) {
   return data;
 }
 
-// ../../frontend/src/utils/zhihuActivities.ts
-var object = (value) => !!value && typeof value === "object" && !Array.isArray(value);
+// frontend/src/utils/zhihuActivities.ts
+var object2 = (value) => !!value && typeof value === "object" && !Array.isArray(value);
 function invalid(label) {
   throw new Error(`\u77E5\u4E4E\u6765\u6E90\u8BB0\u5F55${label}\u65E0\u6548`);
 }
@@ -528,21 +837,21 @@ function optionalText(value, label) {
 }
 function person(value) {
   if (value == null) return;
-  if (!object(value)) invalid("\u884C\u4E3A\u4EBA\u6216\u4F5C\u8005");
+  if (!object2(value)) invalid("\u884C\u4E3A\u4EBA\u6216\u4F5C\u8005");
   if (value.id != null) id(value.id, "\u884C\u4E3A\u4EBA\u6216\u4F5C\u8005");
   for (const field of ["name", "url", "token"]) optionalText(value[field], "\u884C\u4E3A\u4EBA\u6216\u4F5C\u8005");
 }
 function validateZhihuActivitySource(value) {
-  if (!object(value) || value.version !== 1 || !["collections", "activities"].includes(value.scope) || !Array.isArray(value.events) || !Array.isArray(value.folders) || !Array.isArray(value.unparsedRecords)) invalid("\u8303\u56F4\u6216\u7248\u672C");
+  if (!object2(value) || value.version !== 1 || !["collections", "activities"].includes(value.scope) || !Array.isArray(value.events) || !Array.isArray(value.folders) || !Array.isArray(value.unparsedRecords)) invalid("\u8303\u56F4\u6216\u7248\u672C");
   if (value.events.length + value.folders.length > 1e5) invalid("\u6570\u91CF");
-  if (!object(value.coverage) || typeof value.coverage.scope !== "string" || typeof value.coverage.status !== "string" || typeof value.coverage.pagesComplete !== "boolean" || typeof value.coverage.allHistoryComplete !== "boolean" || typeof value.coverage.reason !== "string") invalid("\u91C7\u96C6\u8303\u56F4");
+  if (!object2(value.coverage) || typeof value.coverage.scope !== "string" || typeof value.coverage.status !== "string" || typeof value.coverage.pagesComplete !== "boolean" || typeof value.coverage.allHistoryComplete !== "boolean" || typeof value.coverage.reason !== "string") invalid("\u91C7\u96C6\u8303\u56F4");
   for (const field of ["currentEventIds", "currentFolderIds"]) {
     const entries = value.coverage[field];
     if (entries !== void 0 && (!Array.isArray(entries) || entries.some((entry) => typeof entry !== "string" || !entry) || new Set(entries).size !== entries.length)) invalid("\u672C\u8F6E\u6765\u6E90\u7F16\u53F7");
   }
   const eventIds = /* @__PURE__ */ new Set(), folderIds = /* @__PURE__ */ new Set();
   for (const entry of value.events) {
-    if (!object(entry)) invalid("\u4E8B\u4EF6");
+    if (!object2(entry)) invalid("\u4E8B\u4EF6");
     const key2 = id(entry.id, "\u4E8B\u4EF6");
     if (eventIds.has(key2)) invalid("\u91CD\u590D\u4E8B\u4EF6");
     eventIds.add(key2);
@@ -553,14 +862,14 @@ function validateZhihuActivitySource(value) {
     person(entry.actor);
     for (const field of ["verb", "actionText", "type", "createdAt", "createdAtText"]) optionalText(entry[field], field);
     if (typeof entry.sourceUrl !== "string" || typeof entry.capturedAt !== "string") invalid("\u4E8B\u4EF6\u6765\u6E90");
-    if (!object(entry.target)) invalid("\u4E8B\u4EF6\u76EE\u6807");
+    if (!object2(entry.target)) invalid("\u4E8B\u4EF6\u76EE\u6807");
     if (entry.target.id != null) id(entry.target.id, "\u76EE\u6807");
     for (const field of ["type", "url"]) optionalText(entry.target[field], "\u76EE\u6807");
     person(entry.target.author);
     if (entry.versions !== void 0 && !Array.isArray(entry.versions)) invalid("\u4E8B\u4EF6\u89C2\u5BDF\u5386\u53F2");
   }
   for (const entry of value.folders) {
-    if (!object(entry)) invalid("\u6536\u85CF\u5939");
+    if (!object2(entry)) invalid("\u6536\u85CF\u5939");
     const key2 = id(entry.id, "\u6536\u85CF\u5939");
     if (folderIds.has(key2)) invalid("\u91CD\u590D\u6536\u85CF\u5939");
     folderIds.add(key2);
@@ -573,7 +882,7 @@ function validateZhihuActivitySource(value) {
   }
 }
 function activityEvidenceText(event, target, returned = null) {
-  const targetStatus = object(target?.completeness) ? target.completeness.body : "unknown";
+  const targetStatus = object2(target?.completeness) ? target.completeness.body : "unknown";
   const missing = !["answer", "article", "pin"].includes(event.target.type || "") ? "\u76EE\u6807\u7C7B\u578B\u672A\u9002\u914D\uFF0C\u672A\u8865\u5199\u6B63\u6587\u3002" : !target ? "\u76EE\u6807\u6B63\u6587\u672A\u53D6\u5F97\u3002" : targetStatus === "complete" ? null : targetStatus === "partial" ? "\u76EE\u6807\u6B63\u6587\u4EC5\u53D6\u5F97\u90E8\u5206\u3002" : "\u76EE\u6807\u6B63\u6587\u5B8C\u6574\u6027\u672A\u786E\u8BA4\u3002";
   const lines = [
     event.kind === "collection-item" ? "\u77E5\u4E4E\u6536\u85CF\u6765\u6E90\u8BB0\u5F55\uFF08\u975E\u516C\u8BBA\u8868\u6001\uFF09" : "\u77E5\u4E4E\u52A8\u6001\u6765\u6E90\u8BB0\u5F55\uFF08\u975E\u516C\u8BBA\u8868\u6001\uFF09",
@@ -595,7 +904,7 @@ function activityEvidenceText(event, target, returned = null) {
   return { content: lines.join("\n"), missing };
 }
 
-// src/relations.mjs
+// frontend/src/utils/zhihuRelations.mjs
 var FORMAT = "gonglun-zhihu-overrides";
 var keyOf = (threadId, commentId2) => JSON.stringify([threadId, commentId2]);
 var identifier = (value, label) => {
@@ -787,11 +1096,11 @@ function materializeRelations(archive, overrides = createOverrides()) {
   };
 }
 
-// ../../frontend/src/utils/zhihuArchive.ts
+// frontend/src/utils/zhihuArchive.ts
 function createEmptyZhihuLocalOperations() {
   return { format: "gonglun-zhihu-local-operations", version: 3, operations: [], replyDefinitions: [], messages: [] };
 }
-var object2 = (value) => !!value && typeof value === "object" && !Array.isArray(value);
+var object3 = (value) => !!value && typeof value === "object" && !Array.isArray(value);
 function fail2(message) {
   throw new Error(message);
 }
@@ -811,16 +1120,17 @@ function shortHash(value) {
   return hash2.toString(16).padStart(16, "0");
 }
 function isZhihuInput(value) {
-  return object2(value) && (value.format === "gonglun-zhihu-archive" || value.format === "gonglun-zhihu-reviewed");
+  return object3(value) && (value.format === "gonglun-zhihu-archive" || value.format === "gonglun-zhihu-reviewed");
 }
 function isZhihuViewingData(value) {
-  return object2(value) && value.format === "gonglun-view-3" && object2(value.zhihu) && isZhihuInput(value.zhihu.archive);
+  return object3(value) && value.format === "gonglun-view-3" && object3(value.zhihu) && isZhihuInput(value.zhihu.archive);
 }
 function cloneInput(value) {
   let nodes = 0, characters = 0;
   const seen = /* @__PURE__ */ new Set();
   function copy(entry, depth) {
-    if (++nodes > 2e6 || depth > 50) return fail2("\u77E5\u4E4E\u6587\u4EF6\u8FC7\u5927\u6216\u5D4C\u5957\u8FC7\u6DF1");
+    if (++nodes > 8e6) return fail2("\u77E5\u4E4E\u6587\u4EF6\u8FC7\u5927\uFF1A\u539F\u59CB\u8D44\u6599\u4E0E\u6574\u7406\u65E5\u5FD7\u8D85\u8FC7 8000000 \u4E2A\u6570\u636E\u8282\u70B9");
+    if (depth > 50) return fail2("\u77E5\u4E4E\u6587\u4EF6\u5D4C\u5957\u8FC7\u6DF1\uFF1A\u6700\u591A 50 \u5C42");
     if (entry === null || typeof entry === "boolean") return entry;
     if (typeof entry === "number") return Number.isFinite(entry) ? entry : fail2("\u6587\u4EF6\u5305\u542B\u65E0\u6548\u6570\u5B57");
     if (typeof entry === "string") {
@@ -828,7 +1138,7 @@ function cloneInput(value) {
       if (characters > 1e8) return fail2("\u77E5\u4E4E\u6587\u4EF6\u6587\u5B57\u91CF\u8FC7\u5927");
       return entry;
     }
-    if (!object2(entry) && !Array.isArray(entry)) return fail2("\u77E5\u4E4E\u6587\u4EF6\u5FC5\u987B\u662F\u666E\u901A JSON \u6570\u636E");
+    if (!object3(entry) && !Array.isArray(entry)) return fail2("\u77E5\u4E4E\u6587\u4EF6\u5FC5\u987B\u662F\u666E\u901A JSON \u6570\u636E");
     if (seen.has(entry)) return fail2("\u77E5\u4E4E\u6587\u4EF6\u5305\u542B\u5FAA\u73AF\u5F15\u7528");
     seen.add(entry);
     let result;
@@ -846,16 +1156,38 @@ function cloneInput(value) {
   }
   return copy(value, 0);
 }
+function cloneViewingSource(value) {
+  const archive = isZhihuViewingData(value) ? value.zhihu.archive : object3(value) && value.format === "gonglun-zhihu-reviewed" ? value.archive : value;
+  if (object3(archive)) {
+    if (Array.isArray(archive.items) && Array.isArray(archive.comments) && archive.items.length + archive.comments.length > 1e5) fail2("\u5355\u4EFD\u77E5\u4E4E\u5F52\u6863\u8BB0\u5F55\u8FC7\u591A");
+    const activity = archive.activitySource;
+    if (object3(activity) && Array.isArray(activity.events) && Array.isArray(activity.folders) && activity.events.length + activity.folders.length > 1e5) fail2("\u77E5\u4E4E\u6765\u6E90\u8BB0\u5F55\u6570\u91CF\u65E0\u6548");
+  }
+  if (isZhihuViewingData(value)) return cloneInput({
+    format: value.format,
+    zhihu: { archive: value.zhihu.archive, overrides: value.zhihu.overrides, localOperations: value.zhihu.localOperations },
+    ...value.view !== void 0 ? { view: value.view } : {}
+  });
+  if (object3(value) && value.format === "gonglun-zhihu-reviewed") return cloneInput({
+    format: value.format,
+    version: value.version,
+    archive: value.archive,
+    overrides: value.overrides,
+    localOperations: value.localOperations,
+    ...value.view !== void 0 ? { view: value.view } : {}
+  });
+  return cloneInput(value);
+}
 function validatePerson(value) {
   if (value == null) return;
-  if (!object2(value)) fail2("\u539F\u7AD9\u4F5C\u8005\u8D44\u6599\u65E0\u6548");
+  if (!object3(value)) fail2("\u539F\u7AD9\u4F5C\u8005\u8D44\u6599\u65E0\u6548");
   const person2 = value;
   if (person2.id != null) identifier2(person2.id, "\u4F5C\u8005");
   optionalString(person2.name, "\u4F5C\u8005\u540D\u79F0");
   optionalString(person2.url, "\u4F5C\u8005\u94FE\u63A5");
 }
 function validateFields(value) {
-  if (!object2(value)) fail2("\u539F\u7AD9\u8BB0\u5F55\u65E0\u6548");
+  if (!object3(value)) fail2("\u539F\u7AD9\u8BB0\u5F55\u65E0\u6548");
   const record2 = value;
   identifier2(record2.id, "\u539F\u7AD9\u8BB0\u5F55");
   if (typeof record2.text !== "string") fail2("\u539F\u7AD9\u6B63\u6587\u5FC5\u987B\u662F\u7EAF\u6587\u5B57");
@@ -865,7 +1197,7 @@ function validateFields(value) {
   if (record2.sourceLabels !== void 0 && (!Array.isArray(record2.sourceLabels) || record2.sourceLabels.some((label) => typeof label !== "string"))) fail2("\u539F\u7AD9\u5185\u5BB9\u6807\u8BC6\u65E0\u6548");
 }
 function validateQuestion(value, requireId = true) {
-  if (!object2(value)) fail2("\u539F\u7AD9\u95EE\u9898\u8D44\u6599\u65E0\u6548");
+  if (!object3(value)) fail2("\u539F\u7AD9\u95EE\u9898\u8D44\u6599\u65E0\u6548");
   const question = value;
   if (requireId || question.id != null) identifier2(question.id, "\u95EE\u9898");
   for (const name of ["title", "text", "url", "createdAt", "createdAtText"]) optionalString(question[name], `\u95EE\u9898${name}`);
@@ -873,7 +1205,7 @@ function validateQuestion(value, requireId = true) {
   if (question.sourceLabels !== void 0 && (!Array.isArray(question.sourceLabels) || question.sourceLabels.some((label) => typeof label !== "string"))) fail2("\u95EE\u9898\u5185\u5BB9\u6807\u8BC6\u65E0\u6548");
 }
 function validateArchive(value) {
-  if (!object2(value) || value.format !== "gonglun-zhihu-archive" || value.version !== 1) return fail2("\u4E0D\u652F\u6301\u7684\u77E5\u4E4E\u5F52\u6863\u7248\u672C");
+  if (!object3(value) || value.format !== "gonglun-zhihu-archive" || value.version !== 1) return fail2("\u4E0D\u652F\u6301\u7684\u77E5\u4E4E\u5F52\u6863\u7248\u672C");
   if (value.platform !== void 0 && value.platform !== "zhihu") fail2("\u5F52\u6863\u6765\u6E90\u5E73\u53F0\u4E0D\u662F\u77E5\u4E4E");
   if (!Array.isArray(value.items) || !Array.isArray(value.comments)) return fail2("\u77E5\u4E4E\u5F52\u6863\u7F3A\u5C11\u4F5C\u54C1\u6216\u8BC4\u8BBA\u5217\u8868");
   if (value.items.length + value.comments.length > 1e5) fail2("\u5355\u4EFD\u77E5\u4E4E\u5F52\u6863\u8BB0\u5F55\u8FC7\u591A");
@@ -922,21 +1254,28 @@ function exactTime(value) {
 }
 function validateLocalOperations(value) {
   if (value === void 0) return createEmptyZhihuLocalOperations();
-  if (!object2(value) || value.format !== "gonglun-zhihu-local-operations" || ![1, 2, 3].includes(value.version) || !Array.isArray(value.operations) || value.replyDefinitions !== void 0 && !Array.isArray(value.replyDefinitions) || value.messages !== void 0 && !Array.isArray(value.messages)) return fail2("\u672C\u5730\u5173\u7CFB\u64CD\u4F5C\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548");
+  if (!object3(value) || value.format !== "gonglun-zhihu-local-operations" || ![1, 2, 3].includes(value.version) || !Array.isArray(value.operations) || value.replyDefinitions !== void 0 && !Array.isArray(value.replyDefinitions) || value.messages !== void 0 && !Array.isArray(value.messages)) return fail2("\u672C\u5730\u5173\u7CFB\u64CD\u4F5C\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548");
   const ids = /* @__PURE__ */ new Set();
-  const list = (entry, label) => {
+  const list = (entry, label, allowRepeatedIds = false) => {
     if (!Array.isArray(entry)) return fail2(`${label}\u5FC5\u987B\u662F\u7F16\u53F7\u6570\u7EC4`);
     const result = entry.map((id2) => identifier2(id2, label));
-    if (new Set(result).size !== result.length) fail2(`${label}\u5305\u542B\u91CD\u590D\u7F16\u53F7`);
+    if (!allowRepeatedIds && new Set(result).size !== result.length) fail2(`${label}\u5305\u542B\u91CD\u590D\u7F16\u53F7`);
     return result;
   };
   const operations = value.operations.map((entry) => {
-    if (!object2(entry) || !["REPLY", "AGREE", "DISAGREE", "CLASSIFY", "SUMMARY", "MERGE", "ARRANGE", "CORRECT"].includes(entry.type) || entry.type === "CORRECT" && value.version !== 3) return fail2("\u672C\u5730\u5173\u7CFB\u64CD\u4F5C\u7C7B\u578B\u6216\u7248\u672C\u65E0\u6548");
+    if (!object3(entry) || !["REPLY", "AGREE", "DISAGREE", "CLASSIFY", "SUMMARY", "MERGE", "ARRANGE", "CORRECT"].includes(entry.type) || entry.type === "CORRECT" && value.version !== 3) return fail2("\u672C\u5730\u5173\u7CFB\u64CD\u4F5C\u7C7B\u578B\u6216\u7248\u672C\u65E0\u6548");
     const id2 = identifier2(entry.id, "\u672C\u5730\u64CD\u4F5C");
     if (ids.has(id2)) fail2("\u672C\u5730\u64CD\u4F5C\u7F16\u53F7\u91CD\u590D");
     ids.add(id2);
     if (!exactTime(entry.createdAt) || typeof entry.note !== "string" || entry.note.length > 1e4) fail2("\u672C\u5730\u64CD\u4F5C\u65F6\u95F4\u6216\u8BF4\u660E\u65E0\u6548");
-    const targetRelationIds = list(entry.targetRelationIds, "\u672C\u5730\u64CD\u4F5C\u76EE\u6807");
+    const hasReferences = entry.targetReferences !== void 0 || entry.sourceReferences !== void 0;
+    if (hasReferences && (entry.mode !== "stance" || !["AGREE", "DISAGREE"].includes(entry.type) || value.version !== 3)) fail2("\u53EA\u6709\u65B0\u7248\u8D5E\u540C\u6216\u53CD\u5BF9\u53EF\u4EE5\u643A\u5E26\u6D88\u606F\u90E8\u4EF6\u5730\u5740");
+    const targetRelationIds = list(entry.targetRelationIds, "\u672C\u5730\u64CD\u4F5C\u76EE\u6807", hasReferences);
+    const sourceMessageIds = list(entry.sourceMessageIds ?? [], "\u672C\u5730\u64CD\u4F5C\u6765\u6E90", hasReferences);
+    const references = hasReferences ? {
+      targetReferences: validateZhihuLocalReferences(entry.targetReferences, targetRelationIds, "\u8868\u6001\u76EE\u6807"),
+      sourceReferences: validateZhihuLocalReferences(entry.sourceReferences, sourceMessageIds, "\u8868\u6001\u6765\u6E90")
+    } : {};
     if (!targetRelationIds.length) fail2("\u672C\u5730\u64CD\u4F5C\u7F3A\u5C11\u56DE\u590D\u5173\u7CFB\u76EE\u6807");
     if (entry.mode !== void 0 && (!["create", "append", "stance"].includes(entry.mode) || value.version === 1)) fail2("\u672C\u5730\u64CD\u4F5C\u6A21\u5F0F\u6216\u7248\u672C\u65E0\u6548");
     if (entry.type === "CORRECT" && entry.mode !== "create") fail2("\u672C\u5730\u66F4\u6B63\u5FC5\u987B\u662F\u72EC\u7ACB\u521B\u5EFA\u8BB0\u5F55");
@@ -946,18 +1285,19 @@ function validateLocalOperations(value) {
       type: entry.type,
       createdAt: entry.createdAt,
       targetRelationIds,
-      sourceMessageIds: list(entry.sourceMessageIds ?? [], "\u672C\u5730\u64CD\u4F5C\u6765\u6E90"),
+      sourceMessageIds,
       note: entry.note,
+      ...references,
       ...entry.overrideRevisionIds !== void 0 ? { overrideRevisionIds: list(entry.overrideRevisionIds, "\u5BF9\u5E94\u5173\u7CFB\u4FEE\u8BA2") } : {},
       ...entry.mode !== void 0 ? { mode: entry.mode } : {},
       ...entry.createdMessageIds !== void 0 ? { createdMessageIds: list(entry.createdMessageIds, "\u672C\u5730\u65B0\u589E\u6D88\u606F") } : {},
-      ...entry.memberMessageIds !== void 0 ? { memberMessageIds: list(entry.memberMessageIds, "\u672C\u5730\u7EC4\u7EC7\u6210\u5458") } : {},
+      ...entry.memberMessageIds !== void 0 ? { memberMessageIds: list(entry.memberMessageIds, "\u672C\u5730\u7EC4\u7EC7\u6210\u5458", hasReferences) } : {},
       ...entry.currentClassificationId !== void 0 ? { currentClassificationId: entry.currentClassificationId } : {}
     };
   });
   ids.clear();
   const replyDefinitions = (value.replyDefinitions || []).map((entry) => {
-    if (!object2(entry) || !["original", "manual"].includes(entry.source) || ![null, "sequence", "manual"].includes(entry.method)) return fail2("\u56DE\u590D\u5173\u7CFB\u7248\u672C\u8D44\u6599\u65E0\u6548");
+    if (!object3(entry) || !["original", "manual"].includes(entry.source) || ![null, "sequence", "manual"].includes(entry.method)) return fail2("\u56DE\u590D\u5173\u7CFB\u7248\u672C\u8D44\u6599\u65E0\u6548");
     const id2 = identifier2(entry.id, "\u56DE\u590D\u7248\u672C");
     if (ids.has(id2)) fail2("\u56DE\u590D\u5173\u7CFB\u7248\u672C\u7F16\u53F7\u91CD\u590D");
     ids.add(id2);
@@ -980,7 +1320,7 @@ function validateLocalOperations(value) {
   });
   ids.clear();
   const messages = (value.messages || []).map((entry) => {
-    if (value.version === 1 || !object2(entry) || !["text", "relation"].includes(entry.kind)) return fail2("\u672C\u5730\u65B0\u589E\u6D88\u606F\u683C\u5F0F\u65E0\u6548");
+    if (value.version === 1 || !object3(entry) || !["text", "relation"].includes(entry.kind)) return fail2("\u672C\u5730\u65B0\u589E\u6D88\u606F\u683C\u5F0F\u65E0\u6548");
     const id2 = identifier2(entry.id, "\u672C\u5730\u6D88\u606F");
     if (ids.has(id2)) fail2("\u672C\u5730\u65B0\u589E\u6D88\u606F\u7F16\u53F7\u91CD\u590D");
     ids.add(id2);
@@ -990,20 +1330,26 @@ function validateLocalOperations(value) {
     if (entry.kind === "text" && entry.relationType !== void 0) fail2("\u672C\u5730\u6587\u672C\u4E0D\u80FD\u4F2A\u88C5\u5173\u7CFB");
     optionalString(entry.title, "\u672C\u5730\u7EC4\u7EC7\u6807\u9898");
     if (entry.targetLayout !== void 0 && !["single-column", "multi-column", "single-row"].includes(entry.targetLayout)) fail2("\u672C\u5730\u7EC4\u7EC7\u6392\u5217\u65B9\u5F0F\u65E0\u6548");
-    let correction;
+    let correction, correctionWidth;
     if (entry.relationType === "CORRECT") {
-      const edit = entry.correction;
-      if (value.version !== 3 || !object2(edit) || !["body", "title"].includes(edit.field) || typeof edit.baseContent !== "string" || edit.baseContent.length > 1e6 || !["complete", "partial", "unknown"].includes(edit.baseStatus) || entry.authorId !== LOCAL_AUTHOR.id || entry.author !== LOCAL_AUTHOR.name) fail2("\u672C\u5730\u66F4\u6B63\u57FA\u7840\u5B57\u6BB5\u3001\u4F5C\u8005\u6216\u7248\u672C\u65E0\u6548");
-      const targetMessageId = identifier2(edit.targetMessageId, "\u66F4\u6B63\u76EE\u6807");
-      correction = {
-        field: edit.field,
-        targetMessageId,
-        baseContent: edit.baseContent,
-        baseStatus: edit.baseStatus,
-        baseFingerprint: edit.baseFingerprint
-      };
-      if (correction.baseFingerprint !== correctionFingerprint(targetMessageId, correction.field, correction.baseContent, correction.baseStatus)) fail2("\u672C\u5730\u66F4\u6B63\u57FA\u7840\u5185\u5BB9\u6307\u7EB9\u4E0D\u4E00\u81F4");
-    } else if (entry.correction !== void 0 || entry.authorId !== void 0 || entry.author !== void 0) fail2("\u53EA\u6709\u672C\u5730\u66F4\u6B63\u53EF\u4EE5\u643A\u5E26\u66F4\u6B63\u57FA\u7840\u548C\u72EC\u7ACB\u4F5C\u8005\u5B57\u6BB5");
+      if (value.version !== 3 || entry.authorId !== LOCAL_AUTHOR.id || entry.author !== LOCAL_AUTHOR.name) fail2("\u672C\u5730\u66F4\u6B63\u4F5C\u8005\u6216\u7248\u672C\u65E0\u6548");
+      if (entry.correctionKind === "WIDTH") {
+        if (!isCardWidth(entry.correctionWidth) || entry.correction !== void 0 || entry.content !== "") fail2("\u5BBD\u5EA6\u8C03\u6574\u987B\u4E3A 320\u20132400 \u7684\u6574\u6570\uFF0C\u4E14\u4E0D\u80FD\u5939\u5E26\u6B63\u6587\u66F4\u6B63");
+        correctionWidth = entry.correctionWidth;
+      } else {
+        const edit = entry.correction;
+        if (entry.correctionKind !== void 0 || entry.correctionWidth !== void 0 || !object3(edit) || !["body", "title"].includes(edit.field) || typeof edit.baseContent !== "string" || edit.baseContent.length > 1e6 || !["complete", "partial", "unknown"].includes(edit.baseStatus)) fail2("\u672C\u5730\u66F4\u6B63\u57FA\u7840\u5B57\u6BB5\u6216\u7C7B\u578B\u65E0\u6548");
+        const targetMessageId = identifier2(edit.targetMessageId, "\u66F4\u6B63\u76EE\u6807");
+        correction = {
+          field: edit.field,
+          targetMessageId,
+          baseContent: edit.baseContent,
+          baseStatus: edit.baseStatus,
+          baseFingerprint: edit.baseFingerprint
+        };
+        if (correction.baseFingerprint !== correctionFingerprint(targetMessageId, correction.field, correction.baseContent, correction.baseStatus)) fail2("\u672C\u5730\u66F4\u6B63\u57FA\u7840\u5185\u5BB9\u6307\u7EB9\u4E0D\u4E00\u81F4");
+      }
+    } else if (entry.correction !== void 0 || entry.correctionKind !== void 0 || entry.correctionWidth !== void 0 || entry.authorId !== void 0 || entry.author !== void 0) fail2("\u53EA\u6709\u672C\u5730\u66F4\u6B63\u53EF\u4EE5\u643A\u5E26\u66F4\u6B63\u57FA\u7840\u548C\u72EC\u7ACB\u4F5C\u8005\u5B57\u6BB5");
     return {
       id: id2,
       operationId: identifier2(entry.operationId, "\u672C\u5730\u6D88\u606F\u6240\u5C5E\u64CD\u4F5C"),
@@ -1015,7 +1361,8 @@ function validateLocalOperations(value) {
       content: entry.content,
       ...entry.title !== void 0 ? { title: entry.title } : {},
       ...entry.targetLayout !== void 0 ? { targetLayout: entry.targetLayout } : {},
-      ...correction ? { correction, authorId: LOCAL_AUTHOR.id, author: LOCAL_AUTHOR.name } : {}
+      ...correction ? { correction, authorId: LOCAL_AUTHOR.id, author: LOCAL_AUTHOR.name } : {},
+      ...correctionWidth !== void 0 ? { correctionKind: "WIDTH", correctionWidth, authorId: LOCAL_AUTHOR.id, author: LOCAL_AUTHOR.name } : {}
     };
   });
   return { format: "gonglun-zhihu-local-operations", version: 3, operations, replyDefinitions, messages };
@@ -1023,18 +1370,19 @@ function validateLocalOperations(value) {
 function archiveIdentity(archive) {
   const owner = archive.owner?.id || safeUrl(archive.owner?.url) || "";
   if (archive.activitySource && owner) return `zhihu:${shortHash(JSON.stringify([owner, "source-events", archive.activitySource.scope]))}`;
-  const itemThreads = new Set(archive.items.flatMap((item) => [canonicalThread(item), item.id]));
+  const threadFor = (item) => `${item.type}:${item.id}`;
+  const itemThreads = new Set(archive.items.flatMap((item) => [threadFor(item), item.id]));
   const orphanThreads = [...new Set(archive.comments.map((comment) => comment.threadId).filter((thread) => !itemThreads.has(thread)))].sort();
   const source = JSON.stringify([
     owner,
-    archive.items.map(canonicalThread).sort(),
+    archive.items.map(threadFor).sort(),
     orphanThreads,
     ...archive.activitySource ? [archive.activitySource.scope, archive.activitySource.events.map((event) => event.id).sort()] : []
   ]);
   return `zhihu:${shortHash(source)}`;
 }
 function sourceParts(input) {
-  if (!object2(input)) return fail2("\u4E0D\u662F\u53EF\u9605\u89C8\u7684\u77E5\u4E4E\u6587\u4EF6");
+  if (!object3(input)) return fail2("\u4E0D\u662F\u53EF\u9605\u89C8\u7684\u77E5\u4E4E\u6587\u4EF6");
   let candidate = input, overrides = createOverrides(), view = input.view, local;
   if (isZhihuViewingData(input)) {
     candidate = input.zhihu.archive;
@@ -1055,12 +1403,12 @@ function sourceParts(input) {
 }
 function validateView(value) {
   if (value === void 0) return void 0;
-  if (!object2(value) || !(value.username === null || typeof value.username === "string") || !["list", "graph"].includes(value.mode) || !object2(value.messageFilter) || typeof value.messageFilter.hideSettlement !== "boolean" || typeof value.messageFilter.hideJoin !== "boolean" || !Array.isArray(value.cleanFilters) || !(value.classificationId === null || typeof value.classificationId === "string")) return fail2("\u9605\u89C8\u8BBE\u7F6E\u683C\u5F0F\u65E0\u6548");
+  if (!object3(value) || !(value.username === null || typeof value.username === "string") || !["list", "graph"].includes(value.mode) || !object3(value.messageFilter) || typeof value.messageFilter.hideSettlement !== "boolean" || typeof value.messageFilter.hideJoin !== "boolean" || !Array.isArray(value.cleanFilters) || !(value.classificationId === null || typeof value.classificationId === "string")) return fail2("\u9605\u89C8\u8BBE\u7F6E\u683C\u5F0F\u65E0\u6548");
   if (!isHomeFilterMode(value.homeFilter)) fail2("\u9605\u89C8\u8BBE\u7F6E\u683C\u5F0F\u65E0\u6548");
   const messageTypes = /* @__PURE__ */ new Set(["CONTENT", "RELATION", ...CLEAN_MESSAGE_TYPES.map(([type]) => type)]);
   const nonnegative = (entry) => typeof entry === "number" && Number.isFinite(entry) && entry >= 0;
   for (const rule of value.cleanFilters) {
-    if (!object2(rule) || typeof rule.id !== "string") fail2("\u9605\u89C8\u8BBE\u7F6E\u683C\u5F0F\u65E0\u6548");
+    if (!object3(rule) || typeof rule.id !== "string") fail2("\u9605\u89C8\u8BBE\u7F6E\u683C\u5F0F\u65E0\u6548");
     const filter = rule;
     const valid = filter.kind === "sender" ? typeof filter.username === "string" : filter.kind === "tag" ? typeof filter.tagType === "string" && nonnegative(filter.minCount) : filter.kind === "stake" ? nonnegative(filter.minAmount) && (filter.side === void 0 || ["PRO", "CON"].includes(filter.side)) : filter.kind === "rounds" ? nonnegative(filter.minRounds) : filter.kind === "participants" ? nonnegative(filter.minCount) : filter.kind === "relationType" ? typeof filter.relationType === "string" : filter.kind === "messageType" ? Array.isArray(filter.messageTypes) && filter.messageTypes.length > 0 && filter.messageTypes.every((type) => typeof type === "string" && messageTypes.has(type)) : filter.kind === "time" ? typeof filter.from === "string" && typeof filter.to === "string" && !!(filter.from || filter.to) && (!filter.from || Number.isFinite(Date.parse(filter.from))) && (!filter.to || Number.isFinite(Date.parse(filter.to))) && (!filter.from || !filter.to || Date.parse(filter.from) <= Date.parse(filter.to)) : false;
     if (!valid) fail2("\u9605\u89C8\u8BBE\u7F6E\u683C\u5F0F\u65E0\u6548");
@@ -1078,8 +1426,8 @@ function sourceWarnings(archive) {
   const issueTexts = (value, label) => {
     if (!Array.isArray(value)) return;
     for (const issue of value) {
-      const text = typeof issue === "string" ? issue : object2(issue) ? typeof issue.message === "string" && issue.message.trim() ? issue.message : typeof issue.reason === "string" && issue.reason.trim() ? issue.reason : typeof issue.code === "string" ? issue.code : "" : "";
-      if (text.trim()) add(`${label}\uFF1A${text}`);
+      const text2 = typeof issue === "string" ? issue : object3(issue) ? typeof issue.message === "string" && issue.message.trim() ? issue.message : typeof issue.reason === "string" && issue.reason.trim() ? issue.reason : typeof issue.code === "string" ? issue.code : "" : "";
+      if (text2.trim()) add(`${label}\uFF1A${text2}`);
     }
   };
   if (archive.activitySource) {
@@ -1091,7 +1439,7 @@ function sourceWarnings(archive) {
   }
   let partialBodies = 0, unconfirmedBodies = 0, partialComments = 0, unconfirmedComments = 0;
   for (const item of archive.items) {
-    const state = object2(item.completeness) ? item.completeness : {};
+    const state = object3(item.completeness) ? item.completeness : {};
     if (state.body === "partial") partialBodies++;
     else if (state.body !== "complete") unconfirmedBodies++;
     if (state.comments === "partial") partialComments++;
@@ -1101,8 +1449,8 @@ function sourceWarnings(archive) {
   if (unconfirmedBodies) add(`\u539F\u6587\u4EF6\u4E2D ${unconfirmedBodies} \u6761\u4F5C\u54C1\u7684\u6B63\u6587\u5B8C\u6574\u6027\u672A\u786E\u8BA4\u3002`);
   if (partialComments) add(`\u539F\u6587\u4EF6\u6807\u8BB0 ${partialComments} \u4E2A\u4F5C\u54C1\u7684\u8BC4\u8BBA\u91C7\u96C6\u4E3A\u90E8\u5206\uFF0C\u5DF2\u4FDD\u5B58\u6761\u6570\u4E0D\u4EE3\u8868\u539F\u7AD9\u5168\u90E8\u8BC4\u8BBA\u3002`);
   if (unconfirmedComments) add(`\u539F\u6587\u4EF6\u4E2D ${unconfirmedComments} \u4E2A\u4F5C\u54C1\u7684\u8BC4\u8BBA\u5B8C\u6574\u6027\u672A\u786E\u8BA4\uFF0C\u5DF2\u4FDD\u5B58\u6761\u6570\u4E0D\u4EE3\u8868\u539F\u7AD9\u5168\u90E8\u8BC4\u8BBA\u3002`);
-  const captures = Array.isArray(archive.captures) ? archive.captures.filter(object2) : [];
-  const coverages = captures.map((capture) => capture.coverage).filter(object2);
+  const captures = Array.isArray(archive.captures) ? archive.captures.filter(object3) : [];
+  const coverages = captures.map((capture) => capture.coverage).filter(object3);
   const lastScope = [...coverages].reverse().find((coverage) => coverage.scope === "account" || coverage.scope === "selected-items");
   const latestCoverage = coverages.at(-1);
   if (lastScope?.scope === "selected-items") add("\u539F\u6587\u4EF6\u6700\u8FD1\u58F0\u660E\u7684\u91C7\u96C6\u8303\u56F4\u4EC5\u4E3A\u9009\u5B9A\u4F5C\u54C1\uFF0C\u4E0D\u4EE3\u8868\u5168\u8D26\u53F7\u5907\u4EFD\u3002");
@@ -1120,7 +1468,7 @@ function sourceWarnings(archive) {
   issueTexts(archive.issues, "\u539F\u6587\u4EF6\u95EE\u9898\u8BB0\u5F55");
   for (const item of archive.items) {
     const label = `\u4F5C\u54C1 ${canonicalThread(item)}`;
-    const state = object2(item.completeness) ? item.completeness : {};
+    const state = object3(item.completeness) ? item.completeness : {};
     if (typeof state.reason === "string" && state.reason.trim()) add(`${label} \u7684\u5B8C\u6574\u6027\u8BF4\u660E\uFF1A${state.reason}`);
     issueTexts(item.issues, `${label} \u7684\u95EE\u9898\u8BB0\u5F55`);
   }
@@ -1130,12 +1478,12 @@ function sourceWarnings(archive) {
   return [...warnings];
 }
 function prepareZhihuForViewing(input) {
-  const { archive, overrides, relations, localOperations, view } = sourceParts(cloneInput(input));
+  const { archive, overrides, relations: relations2, localOperations, view } = sourceParts(cloneViewingSource(input));
   const messages = [], projectedRelations = [];
   const byMessageId = {};
   const users = /* @__PURE__ */ new Map();
   const warnings = ["\u672C\u5730\u77E5\u4E4E\u8D44\u6599\uFF0C\u4EC5\u4F9B\u9605\u89C8\uFF1B\u539F\u7AD9\u5185\u5BB9\u672A\u7ECF\u5E73\u53F0\u8BA4\u8BC1\u3002\u4EBA\u5DE5\u6574\u7406\u4E0E\u539F\u59CB\u8BC1\u636E\u5206\u522B\u4FDD\u7559\u3002", ...sourceWarnings(archive)];
-  const rows = new Map(relations.map((row) => [key(row.threadId, row.commentId), row]));
+  const rows = new Map(relations2.map((row) => [key(row.threadId, row.commentId), row]));
   const aliases = /* @__PURE__ */ new Map();
   const threads = new Set(archive.comments.map((comment) => comment.threadId));
   const itemsByThread = /* @__PURE__ */ new Map();
@@ -1260,7 +1608,7 @@ function prepareZhihuForViewing(input) {
       author: row.source === "manual" ? LOCAL_AUTHOR.name : originalAuthor.author
     };
   }
-  const currentDefinitions = relations.flatMap((row) => definition(row) || []);
+  const currentDefinitions = relations2.flatMap((row) => definition(row) || []);
   const knownDefinitions = new Map(currentDefinitions.map((value) => [value.id, value]));
   for (const saved of localOperations.replyDefinitions) {
     const original = originalRows.get(key(saved.threadId, saved.commentId));
@@ -1287,7 +1635,7 @@ function prepareZhihuForViewing(input) {
       const source = sourceComments.get(key(saved.threadId, saved.commentId));
       const versions = Array.isArray(source.versions) ? source.versions : [];
       for (const version of versions) {
-        if (!object2(version) || version.threadId !== saved.threadId || typeof version.id !== "string" || (version.sourceId || version.id) !== saved.commentId) continue;
+        if (!object3(version) || version.threadId !== saved.threadId || typeof version.id !== "string" || (version.sourceId || version.id) !== saved.commentId) continue;
         try {
           validateFields(version);
           const observation = version;
@@ -1385,7 +1733,7 @@ function prepareZhihuForViewing(input) {
   }
   const questions = new Map((archive.questions || []).map((question) => [question.id, question]));
   const primaryIds = new Set(questions.keys());
-  const questionRank = (question) => typeof question.text === "string" ? object2(question.completeness) && question.completeness.body === "complete" ? 2 : 1 : 0;
+  const questionRank = (question) => typeof question.text === "string" ? object3(question.completeness) && question.completeness.body === "complete" ? 2 : 1 : 0;
   for (const item of archive.items) if (item.type === "answer" && item.question?.id) {
     const previous = questions.get(item.question.id);
     if (!previous || !primaryIds.has(item.question.id) && questionRank(item.question) > questionRank(previous)) questions.set(item.question.id, item.question);
@@ -1399,10 +1747,10 @@ function prepareZhihuForViewing(input) {
     if (!answers.length) continue;
     const ownedThreads = new Set(answers.flatMap((item) => [canonicalThread(item), ...rawItemCounts.get(item.id) === 1 ? [item.id] : []]));
     const memberIds = messages.filter((message) => !message.supersededBy && ownedThreads.has(byMessageId[message.id]?.threadId)).map((message) => message.id);
-    const id2 = questionMessageId(question.id), known = typeof question.text === "string" && (question.text.length > 0 || object2(question.completeness) && question.completeness.body === "complete");
+    const id2 = questionMessageId(question.id), known = typeof question.text === "string" && (question.text.length > 0 || object3(question.completeness) && question.completeness.body === "complete");
     const questionTitle = typeof question.title === "string" ? question.title : null;
-    const titleCompleteness = object2(question.completeness) && ["complete", "partial", "unknown"].includes(question.completeness.title) ? question.completeness.title : "unknown";
-    const descriptionCompleteness = known && object2(question.completeness) && ["complete", "partial"].includes(question.completeness.body) ? question.completeness.body : "unknown";
+    const titleCompleteness = object3(question.completeness) && ["complete", "partial", "unknown"].includes(question.completeness.title) ? question.completeness.title : "unknown";
+    const descriptionCompleteness = known && object3(question.completeness) && ["complete", "partial"].includes(question.completeness.body) ? question.completeness.body : "unknown";
     const info = { ...metadata(question, "question", `question:${question.id}`, safeUrl(question.url)), questionTitle, titleCompleteness, descriptionKnown: known, descriptionCompleteness };
     const { author, authorId } = authorship(question, id2);
     appendRelation({
@@ -1421,13 +1769,62 @@ function prepareZhihuForViewing(input) {
     questionCategories.push(id2);
     for (const member of memberIds) questionMembers.add(member);
     if (!known) warnings.push(`\u95EE\u9898 ${question.id} \u7684\u63CF\u8FF0\u672A\u53D6\u5F97\uFF1B\u5206\u7C7B\u6B63\u6587\u7559\u7A7A\u4E0D\u4EE3\u8868\u539F\u7AD9\u63CF\u8FF0\u4E3A\u7A7A\u3002`);
-    else if (!object2(question.completeness) || question.completeness.body !== "complete") warnings.push(`\u95EE\u9898 ${question.id} \u7684\u63CF\u8FF0\u5B8C\u6574\u6027\u672A\u786E\u8BA4\u3002`);
+    else if (!object3(question.completeness) || question.completeness.body !== "complete") warnings.push(`\u95EE\u9898 ${question.id} \u7684\u63CF\u8FF0\u5B8C\u6574\u6027\u672A\u786E\u8BA4\u3002`);
+  }
+  function appendNavigation(id2, title, targets, options = {}) {
+    appendRelation({
+      id: id2,
+      type: "CLASSIFY",
+      sourceMessageId: null,
+      targets: [...new Set(targets)],
+      content: options.content ?? "",
+      title,
+      label: "\u6309\u5DF2\u91C7\u96C6\u8D44\u6599\u751F\u6210\u7684\u9605\u89C8\u5206\u7C7B",
+      author: CATEGORY_AUTHOR.name,
+      authorId: CATEGORY_AUTHOR.id,
+      createdAt: "",
+      meta: {
+        kind: options.kind ?? "source-category",
+        threadId: `navigation:${id2}`,
+        sourceId: options.sourceId ?? id2,
+        sourceUrl: options.sourceUrl ?? null,
+        authorName: CATEGORY_AUTHOR.name,
+        createdAt: null,
+        createdAtText: null,
+        sourceLabels: options.sourceLabels ?? [],
+        ...archive.activitySource ? { activityScope: archive.activitySource.scope } : {}
+      }
+    });
+  }
+  const discussionMembers = /* @__PURE__ */ new Map();
+  for (const message of messages) {
+    if (message.supersededBy) continue;
+    const item = itemsByThread.get(byMessageId[message.id]?.threadId);
+    if (item) {
+      const key2 = canonicalThread(item), members = discussionMembers.get(key2) ?? [];
+      members.push(message.id);
+      discussionMembers.set(key2, members);
+    }
+  }
+  const articleCategories = /* @__PURE__ */ new Map(), articleMembers = /* @__PURE__ */ new Set();
+  for (const item of archive.items) if (item.type === "article") {
+    const id2 = `zhihu:article:${encodeURIComponent(item.id)}`, members = discussionMembers.get(canonicalThread(item)) ?? [itemId(item)];
+    const firstParagraph = item.text.split(/\r?\n+/u).find((paragraph) => paragraph.trim().length > 0) ?? "";
+    appendNavigation(id2, item.title ?? "\u6587\u7AE0\uFF08\u6807\u9898\u672A\u53D6\u5F97\uFF09", members, {
+      content: firstParagraph,
+      sourceId: item.id,
+      sourceUrl: safeUrl(item.url),
+      sourceLabels: [...item.sourceLabels ?? []]
+    });
+    articleCategories.set(item.id, id2);
+    for (const member of members) articleMembers.add(member);
   }
   const membersByType = /* @__PURE__ */ new Map();
   for (const item of archive.items) if (!membersByType.has(item.type)) membersByType.set(item.type, []);
   membersByType.get("answer")?.push(...questionCategories);
+  membersByType.get("article")?.push(...articleCategories.values());
   for (const message of messages) {
-    if (message.supersededBy || questionMembers.has(message.id)) continue;
+    if (message.supersededBy || questionMembers.has(message.id) || articleMembers.has(message.id)) continue;
     const item = itemsByThread.get(byMessageId[message.id]?.threadId);
     if (item) membersByType.get(item.type).push(message.id);
   }
@@ -1457,8 +1854,68 @@ function prepareZhihuForViewing(input) {
     });
   }
   if (archive.activitySource) {
+    let contentPaths = function(parentId, events) {
+      const selectedItems = /* @__PURE__ */ new Map();
+      for (const event of events) {
+        const item = event.target.id && event.target.type ? itemsByThread.get(`${event.target.type}:${event.target.id}`) : void 0;
+        if (item) selectedItems.set(canonicalThread(item), item);
+      }
+      const byAuthor = /* @__PURE__ */ new Map();
+      for (const item of selectedItems.values()) {
+        const author = item.author, key2 = author?.id ? `id:${author.id}` : safeUrl(author?.url) ? `url:${safeUrl(author?.url)}` : `work:${canonicalThread(item)}`;
+        const group = byAuthor.get(key2) ?? { author, items: [] };
+        group.items.push(item);
+        byAuthor.set(key2, group);
+      }
+      const children = [];
+      for (const [authorKey, group] of byAuthor) {
+        const authorId = `zhihu:author-category:${shortHash(JSON.stringify([parentId, authorKey]))}`, typeIds = [];
+        for (const { type, title } of TYPE_CATEGORIES) {
+          const items = group.items.filter((item) => item.type === type);
+          if (!items.length) continue;
+          const typeId = `${authorId}:type:${type}`, targets = [], groupedQuestions = /* @__PURE__ */ new Map();
+          for (const item of items) {
+            if (type === "article") {
+              targets.push(articleCategories.get(item.id));
+              continue;
+            }
+            if (type === "answer" && item.question?.id) {
+              const subset = groupedQuestions.get(item.question.id) ?? [];
+              subset.push(item);
+              groupedQuestions.set(item.question.id, subset);
+            } else targets.push(...discussionMembers.get(canonicalThread(item)) ?? [itemId(item)]);
+          }
+          for (const [questionId, answers] of groupedQuestions) {
+            const question = questions.get(questionId), id2 = `${typeId}:question:${encodeURIComponent(questionId)}`;
+            appendNavigation(
+              id2,
+              question.title ?? "\u95EE\u9898\u6807\u9898\u672A\u53D6\u5F97",
+              answers.flatMap((item) => discussionMembers.get(canonicalThread(item)) ?? [itemId(item)]),
+              { sourceId: questionId, sourceUrl: safeUrl(question.url) }
+            );
+            targets.push(id2);
+          }
+          appendNavigation(typeId, title, targets, { sourceId: type });
+          typeIds.push(typeId);
+        }
+        appendNavigation(
+          authorId,
+          group.author?.name || "\u4F5C\u8005\u672A\u63D0\u4F9B",
+          typeIds,
+          { sourceId: authorKey, sourceUrl: safeUrl(group.author?.url) }
+        );
+        children.push(authorId);
+      }
+      const evidenceIds = events.flatMap((event) => evidenceByEvent.get(event.id) ?? []);
+      if (evidenceIds.length) {
+        const id2 = `${parentId}:evidence`;
+        appendNavigation(id2, "\u6765\u6E90\u8BB0\u5F55\u4E0E\u7F3A\u5931\u63D0\u793A", evidenceIds);
+        children.push(id2);
+      }
+      return children;
+    };
     const source = archive.activitySource, rootId = `zhihu:source:${source.scope}`;
-    const folderMembers = new Map(source.folders.map((folder) => [folder.id, []])), rootMembers = [];
+    const rootMembers = [], evidenceByEvent = /* @__PURE__ */ new Map();
     const currentEvents = source.coverage.currentEventIds ? new Set(source.coverage.currentEventIds) : null;
     const person2 = (value) => value ? { ...value, name: value.name || "" } : null;
     for (const event of source.events) {
@@ -1487,10 +1944,9 @@ function prepareZhihuForViewing(input) {
         sourceUrl: event.sourceUrl,
         capturedAt: event.capturedAt
       } });
-      const members = source.scope === "collections" && event.folderId && folderMembers.has(event.folderId) ? folderMembers.get(event.folderId) : rootMembers;
-      members.push(id2);
+      const members = [id2];
+      evidenceByEvent.set(event.id, members);
       if (evidence.missing) warnings.push(`\u6765\u6E90\u4E8B\u4EF6 ${event.id}\uFF1A${evidence.missing}`);
-      if (source.scope === "collections" && event.folderId && !folderMembers.has(event.folderId)) warnings.push(`\u6765\u6E90\u4E8B\u4EF6 ${event.id} \u7684\u6536\u85CF\u5939\u8D44\u6599\u672A\u53D6\u5F97\uFF1B\u4FDD\u7559\u5939\u7F16\u53F7\uFF0C\u672A\u731C\u6D4B\u5939\u540D\u79F0\u3002`);
       if (targetId) {
         const referenceId = `zhihu:event-reference:${source.scope}:${encodeURIComponent(event.id)}`;
         appendRelation({
@@ -1517,23 +1973,49 @@ function prepareZhihuForViewing(input) {
         members.push(referenceId);
       }
     }
-    if (source.scope === "collections") for (const folder of source.folders) {
-      const id2 = `zhihu:folder:${encodeURIComponent(folder.id)}`, record2 = { id: folder.id, text: folder.description || "", author: person2(folder.creator), createdAt: folder.createdAt };
-      const { author, authorId } = authorship(record2, id2);
-      appendRelation({
-        id: id2,
-        type: "CLASSIFY",
-        sourceMessageId: null,
-        targets: folderMembers.get(folder.id),
-        content: folder.description || "",
-        title: folder.title || "\u6536\u85CF\u5939\uFF08\u6807\u9898\u672A\u53D6\u5F97\uFF09",
-        label: "\u539F\u7AD9\u6536\u85CF\u5939",
-        author,
-        authorId,
-        createdAt: exactTime(folder.createdAt),
-        meta: { ...metadata(record2, "source-folder", `folder:${folder.id}`, safeUrl(folder.url) || safeUrl(folder.sourceUrl)), activityScope: source.scope }
-      });
-      rootMembers.push(id2);
+    if (source.scope === "collections") {
+      const folderIds = /* @__PURE__ */ new Set([...source.folders.map((folder) => folder.id), ...source.events.flatMap((event) => event.folderId ? [event.folderId] : [])]);
+      for (const folderId of folderIds) {
+        const folder = source.folders.find((entry) => entry.id === folderId), id2 = `zhihu:folder:${encodeURIComponent(folderId)}`;
+        const members = contentPaths(id2, source.events.filter((event) => event.folderId === folderId));
+        if (folder) {
+          const record2 = { id: folder.id, text: folder.description || "", author: person2(folder.creator), createdAt: folder.createdAt };
+          const { author, authorId } = authorship(record2, id2);
+          appendRelation({
+            id: id2,
+            type: "CLASSIFY",
+            sourceMessageId: null,
+            targets: members,
+            content: folder.description || "",
+            title: folder.title || "\u6536\u85CF\u5939\uFF08\u6807\u9898\u672A\u53D6\u5F97\uFF09",
+            label: "\u539F\u7AD9\u6536\u85CF\u5939",
+            author,
+            authorId,
+            createdAt: exactTime(folder.createdAt),
+            meta: { ...metadata(record2, "source-folder", `folder:${folder.id}`, safeUrl(folder.url) || safeUrl(folder.sourceUrl)), activityScope: source.scope }
+          });
+        } else {
+          appendNavigation(id2, "\u6536\u85CF\u5939\uFF08\u8D44\u6599\u672A\u53D6\u5F97\uFF09", members, { kind: "source-folder", sourceId: folderId });
+          warnings.push(`\u6536\u85CF\u5939 ${folderId} \u7684\u8D44\u6599\u672A\u53D6\u5F97\uFF1B\u4FDD\u7559\u5176\u5DF2\u91C7\u96C6\u5185\u5BB9\uFF0C\u672A\u731C\u6D4B\u6536\u85CF\u5939\u540D\u79F0\u3002`);
+        }
+        rootMembers.push(id2);
+      }
+      const unfiled = source.events.filter((event) => !event.folderId);
+      if (unfiled.length) {
+        const id2 = `${rootId}:unfiled`;
+        appendNavigation(id2, "\u6536\u85CF\u5939\u5F52\u5C5E\u672A\u53D6\u5F97", contentPaths(id2, unfiled));
+        rootMembers.push(id2);
+      }
+    } else {
+      const likeVerbs = /* @__PURE__ */ new Set(["ANSWER_VOTE_UP", "ARTICLE_VOTE_UP", "PIN_VOTE_UP", "PIN_LIKE"]);
+      const liked = source.events.filter((event) => likeVerbs.has(event.verb ?? ""));
+      const other = source.events.filter((event) => !likeVerbs.has(event.verb ?? ""));
+      for (const [key2, title, events] of [["likes", "\u70B9\u8D5E", liked], ["other", "\u5176\u4ED6\u52A8\u6001", other]]) {
+        if (!events.length) continue;
+        const id2 = `${rootId}:${key2}`;
+        appendNavigation(id2, title, contentPaths(id2, events));
+        rootMembers.push(id2);
+      }
     }
     appendRelation({
       id: rootId,
@@ -1541,8 +2023,8 @@ function prepareZhihuForViewing(input) {
       sourceMessageId: null,
       targets: rootMembers,
       title: source.scope === "collections" ? "\u6536\u85CF\u5939" : "\u52A8\u6001",
-      content: "\u8FD9\u662F\u77E5\u4E4E\u6765\u6E90\u8BB0\u5F55\u76EE\u5F55\u3002\u76EE\u6807\u4F5C\u54C1\u4FDD\u7559\u539F\u4F5C\u8005\uFF0C\u6536\u85CF\u6216\u8D5E\u540C\u52A8\u6001\u4E0D\u4F1A\u6210\u4E3A\u516C\u8BBA\u8868\u6001\u3002",
-      label: "\u6765\u6E90\u8BB0\u5F55\u76EE\u5F55",
+      content: "\u6309\u5DF2\u91C7\u96C6\u4F5C\u8005\u4E0E\u5185\u5BB9\u7C7B\u578B\u9605\u89C8\u3002\u4EC5\u5305\u542B\u8FD9\u4EFD\u6587\u4EF6\u4E2D\u7684\u4F5C\u54C1\uFF1B\u6765\u6E90\u8BB0\u5F55\u548C\u7F3A\u5931\u63D0\u793A\u5355\u72EC\u4FDD\u7559\u3002",
+      label: "\u6765\u6E90\u5185\u5BB9\u76EE\u5F55",
       author: CATEGORY_AUTHOR.name,
       authorId: CATEGORY_AUTHOR.id,
       createdAt: "",
@@ -1559,7 +2041,12 @@ function prepareZhihuForViewing(input) {
       }
     });
   }
-  const pending = relations.filter((row) => row.needsReview).length;
+  for (const relation of projectedRelations) if (relation.relationType === "CLASSIFY") {
+    relation.payload = { ...relation.payload, sourceNavigation: true };
+    const message = messages.find((entry) => entry.id === relation.id);
+    message.relationPayload = relation.payload;
+  }
+  const pending = relations2.filter((row) => row.needsReview).length;
   if (pending) warnings.push(`${pending} \u6761\u8BC4\u8BBA\u7684\u56DE\u590D\u5173\u7CFB\u4ECD\u5F85\u6838\u5BF9\uFF1B\u672A\u731C\u6D4B\u7F3A\u5931\u7684\u76F4\u63A5\u56DE\u590D\u5BF9\u8C61\u3002`);
   if (archive.comments.some((comment) => !itemsByThread.has(comment.threadId))) warnings.push("\u90E8\u5206\u8BC4\u8BBA\u7F3A\u5C11\u5BF9\u5E94\u4F5C\u54C1\uFF0C\u4FDD\u7559\u4E3A\u72EC\u7ACB\u8BB0\u5F55\u3002");
   const data = {
@@ -1575,7 +2062,7 @@ function prepareZhihuForViewing(input) {
       archiveId: archiveIdentity(archive),
       archive,
       overrides,
-      relations,
+      relations: relations2,
       localOperations,
       replyRelations,
       byMessageId,
@@ -1588,7 +2075,7 @@ function prepareZhihuForViewing(input) {
   return projectZhihuLocalAdditions(data, knownDefinitions);
 }
 
-// ../../frontend/src/utils/zhihuGonglunExport.ts
+// frontend/src/utils/zhihuGonglunExport.ts
 function serializeGonglunZhihuViewingData(input) {
   const data = prepareZhihuForViewing(input);
   return `${JSON.stringify({ ...data, exportedAt: (/* @__PURE__ */ new Date()).toISOString() }, null, 2)}

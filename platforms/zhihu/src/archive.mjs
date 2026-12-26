@@ -217,7 +217,10 @@ function bestObservedRecord(versions) {
   return record;
 }
 function mergeRecords(previous, incoming, at, keyOf, normalize) {
-  const result = structuredClone(previous);
+  // Records are immutable observations. Copy the array and only rebuild records
+  // actually seen on this page, retaining all earlier versions unchanged.
+  if (!incoming.length) return previous;
+  const result = previous.slice();
   const positions = new Map(result.map((record, index) => [keyOf(record), index]));
   for (const raw of incoming) {
     const record = normalize(raw);
@@ -230,7 +233,7 @@ function mergeRecords(previous, incoming, at, keyOf, normalize) {
       continue;
     }
     const existing = result[position];
-    const versions = existing.versions?.length ? existing.versions : [{ capturedAt: existing.lastCapturedAt || existing.firstCapturedAt || at, ...normalize(existing) }];
+    const versions = existing.versions?.length ? existing.versions.slice() : [{ capturedAt: existing.lastCapturedAt || existing.firstCapturedAt || at, ...normalize(existing) }];
     const before = [...versions].reverse().find(version => version.capturedAt <= at);
     if (!before || stable(stripVersion(before)) !== stable(record)) {
       if (!versions.some(version => version.capturedAt === at && stable(stripVersion(version)) === stable(record))) {
@@ -257,6 +260,21 @@ export function createArchive({ owner = null, capturedAt, method: selectedMethod
   };
 }
 
+const captureIndexes = new WeakMap();
+function appendCapture(previous, observation) {
+  let keys = captureIndexes.get(previous);
+  if (!keys) {
+    keys = new Set(previous.map(stable));
+    captureIndexes.set(previous, keys);
+  }
+  const key = stable(observation);
+  if (keys.has(key)) return previous;
+  const next = [...previous, observation];
+  if (previous.length && previous.at(-1).capturedAt > observation.capturedAt) next.sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
+  captureIndexes.set(next, new Set([...keys, key]));
+  return next;
+}
+
 /** Merge an observation into a new archive; unchanged records are deduplicated. */
 export function mergeCapture(archive, capture) {
   if (archive?.format !== ARCHIVE_FORMAT || archive.version !== ARCHIVE_VERSION) throw new TypeError('不支持的归档格式或版本');
@@ -267,7 +285,7 @@ export function mergeCapture(archive, capture) {
   const selectedMethod = method(capture.method, METHODS.has(archive.provenance?.method) ? archive.provenance.method : 'local-browser-capture');
   const previousMethods = archive.provenance?.methods ?? [archive.provenance?.method];
   const next = {
-    ...structuredClone(archive), owner: mergeOwner(archive.owner, capture.owner),
+    ...archive, owner: mergeOwner(archive.owner, capture.owner),
     updatedAt: archive.updatedAt > at ? archive.updatedAt : at,
     items: mergeRecords(archive.items, capture.items, at, itemKey, normalizeItem),
     comments: mergeRecords(archive.comments, capture.comments, at, commentKey, normalizeComment),
@@ -281,10 +299,11 @@ export function mergeCapture(archive, capture) {
     questionIds: (capture.questions ?? []).map(value => normalizeQuestion(value).id),
     coverage: coverage(capture.coverage), issues: issues(capture.issues),
   };
-  if (!next.captures.some(value => stable(value) === stable(observation))) next.captures.push(observation);
-  next.captures.sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
-  const allIssues = [...issues(archive.issues), ...observation.issues];
-  next.issues = [...new Map(allIssues.map(value => [stable(value), value])).values()];
+  next.captures = appendCapture(archive.captures, observation);
+  if (observation.issues.length) {
+    const allIssues = [...issues(archive.issues), ...observation.issues];
+    next.issues = [...new Map(allIssues.map(value => [stable(value), value])).values()];
+  }
   return next;
 }
 

@@ -66,6 +66,7 @@ test('standalone file QA checks native evidence and roundtrip without silently c
   const report = JSON.parse(result.stdout);
   assert.equal(report.ok, true); assert.equal(report.validationMode, 'bundled-adapter');
   assert.equal(report.checks.roundtripOriginalEvidence, true); assert.equal(report.counts.items, 1); assert.equal(report.counts.comments, 1);
+  assert.equal(report.checks.uniqueMessageIds, true); assert.equal(report.checks.originalRecordsHaveOneTypeBranch, true);
   assert.equal(report.counts.edges, null); assert.ok(report.notRun.includes('nativeContainerEffect'));
   assert.equal(report.checks.inactiveConnectionsHidden, undefined);
   const organized = prepareZhihuForViewing(archive), operationId = 'structural-organization', groupId = `zhihu:added:${operationId}:0`;
